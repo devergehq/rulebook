@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>The rulebook</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#070f26);--ink:light-dark(#14203d,#e8ecf8);--dim:light-dark(#4c5876,#aab4d0);
+--line:light-dark(#d3d9ea,#2b3a68);--soft:light-dark(#eef1fa,#101c3f);--hot:light-dark(#c00d50,#ff6fa3);--ok:light-dark(#11663c,#6fdca4)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;font:16px/1.5 system-ui;background:var(--bg);color:var(--ink)}
+header{background:#0b1f4b;color:#fff;padding:18px 24px}
+header div{max-width:932px;margin:auto}main{max-width:980px;margin:auto}
+h1{margin:0;font-size:26px}header p{margin:4px 0 0;color:#d5dcf2}
+main{padding:20px 24px 80px}
+nav{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px;align-items:center}
+button,input,textarea,select{font:inherit;color:inherit}
+button{min-height:40px;padding:0 14px;border:1px solid var(--line);border-radius:8px;background:none;cursor:pointer}
+button[aria-pressed=true],button.main{background:#0b1f4b;color:#fff;border-color:light-dark(#0b1f4b,#5a74c4)}
+button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid var(--hot);outline-offset:2px}
+input[type=text],input[type=password],textarea,select{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+select{width:auto;min-height:40px}textarea{min-height:76px;resize:vertical}
+article,form{border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin-bottom:16px}
+article h2{font-size:19px;line-height:1.4;margin:4px 0 6px}article h3,label b{font-size:14px}h3{margin:16px 0 4px}
+.meta{font-size:14px;color:var(--dim)}p{margin:4px 0;overflow-wrap:anywhere}
+.warn{border-left:4px solid var(--hot);background:var(--soft);padding:10px 14px;margin:0 0 16px}.bad{color:var(--hot)}.good{color:var(--ok)}
+li{margin:4px 0;overflow-wrap:anywhere}ul{margin:0;padding-left:20px}details{margin-top:12px}summary{cursor:pointer;font-size:14px;padding:4px 0}
+.act{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}label{display:block;margin:12px 0}
+fieldset{border:0;padding:0;margin:12px 0}fieldset label{display:inline-flex;gap:6px;align-items:center;margin:0 16px 0 0;min-height:36px}legend{font-size:14px;font-weight:700;padding:0}
+</style>
+<header><div><h1>The rulebook</h1><p id="sum">Loading</p></div></header>
+<main><div id="note" role="status"></div><nav id="nav" aria-label="Rules to show"></nav><div id="list"></div></main>
+<script>
+const $ = id => document.getElementById(id)
+// Everything agents wrote goes in as text, never as HTML.
+const E = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e }
+const when = s => new Date(s.replace(' ', 'T') + 'Z').toLocaleString()
+const STAGES = ['design', 'build', 'integrate', 'review']
+let data, last = '', missed = 0, state = 'proposed', project = '', token = '', confirmed = '', setup = '', open = null, draft = null, message = null
+
+// The tokens stay in these variables only. Browser storage is a file on disk that any program could read.
+async function post(url, body) {
+  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+  if (r.status == 401) token = ''
+  if (!r.ok) throw Error(await r.text())
+  return r.status == 204 ? null : r.json()
+}
+function say(text, cls) { message = text ? [text, cls] : null; note() }
+function note() {
+  const out = []
+  const bad = data ? data.rules.filter(r => r.unsigned) : []
+  if (bad.length) out.push(E('p', `${bad.map(r => r.key).join(', ')}: someone recorded a decision without your signature. It has been ignored. See the history of the rule.`, 'warn bad'))
+  if (message) out.push(E('p', message[0], 'warn ' + message[1]))
+  $('note').replaceChildren(...out)
+}
+// `was`: the text before anyone typed, when that is not what the field starts with.
+function field(name, value, area, was = value) {
+  const l = E('label'), i = document.createElement(area ? 'textarea' : 'input')
+  if (!area) i.type = 'text'
+  i.defaultValue = was; i.value = value; l.append(E('b', name), i)
+  return [l, i]
+}
+function buttons(form, label, cancel) {
+  const row = E('div', null, 'act'), go = E('button', label, 'main'), no = E('button', 'Cancel')
+  go.type = 'submit'; no.type = 'button'; no.onclick = cancel
+  row.append(go, ...(cancel ? [no] : [])); form.append(row)
+}
+function close() { open = draft = null; say(); draw() }
+
+// The one-time link gives this page the right to set the first passphrase. It is taken out of the address
+// bar at once, and traded for a right that only this page has.
+async function arrive() {
+  const [, link] = location.hash.match(/^#setup=(.+)/) || []
+  if (!link) return
+  history.replaceState(null, '', location.pathname + location.search)
+  try { setup = (await post('/setup', { token: link })).token; if (data) draw() } catch (e) { if (!data || !data.passphrase_chosen) say('The set-up link did not work: ' + e.message, 'bad') }
+}
+function noLink(cancel) {
+  const d = E('div', null, 'warn'), row = E('div', null, 'act'), no = E('button', 'Close')
+  d.append(E('p', 'You have no passphrase yet. Your decisions are signed with it, so it can only be set from a one-time link.'),
+    E('p', 'In the Millryte menu, click Rulebook again. Without the app, start `rulebook serve` again in a terminal and open the link it prints. The link works once, and only until you reload the page.'))
+  no.onclick = cancel; row.append(no); d.append(row); return d
+}
+
+// The passphrase is asked for when a decision needs it, and is kept nowhere in the page.
+function askPassphrase(then, cancel) {
+  const first = !data.passphrase_chosen
+  if (first && !setup) return noLink(cancel)
+  const f = E('form')
+  f.append(E('h2', first ? 'Choose your passphrase' : 'Enter your passphrase'))
+  f.append(E('p', first
+    ? 'Your decisions are signed with it, so an agent cannot make a rule active for you. Use at least 10 characters and keep it in your password manager. It cannot be recovered.'
+    : `Chosen ${when(data.passphrase_chosen)}. If you did not choose one, an agent did: stop here and see the README.`))
+  if (draft) f.append(E('p', 'The rulebook locked, so nothing was saved. What you typed is kept, and comes back when you unlock.', 'bad'))
+  const box = name => { const [l, i] = field(name, ''); i.type = 'password'; i.autocomplete = first ? 'new-password' : 'current-password'; f.append(l); return i }
+  const a = box('Passphrase'), b = first ? box('The same again') : null
+  const err = E('p', '', 'bad'); err.setAttribute('role', 'alert'); f.append(err)
+  buttons(f, first ? 'Choose it' : 'Unlock', cancel)
+  f.onsubmit = async ev => {
+    ev.preventDefault()
+    if (b && a.value != b.value) return err.textContent = 'The two are different.'
+    try { token = (await post(first ? '/choose' : '/unlock', { passphrase: a.value, token: setup })).token } catch (e) { return err.textContent = e.message }
+    setup = ''
+    try { await load() } catch { last = '' }
+    // Known without asking: this page has just chosen it, or used it.
+    if (first && !data.passphrase_chosen) data.passphrase_chosen = new Date().toISOString().slice(0, 19)
+    then()
+  }
+  return f
+}
+
+const LABEL = { activate: 'Make it active', edit: 'Save the change', retire: 'Retire it', decline: 'Decline it' }
+function decision(r, action) {
+  if (!token) return askPassphrase(draw, close)
+  const f = E('form'), words = action == 'activate' || action == 'edit'
+  let s, p, boxes, scope
+  if (words) {
+    f.append(E('p', action == 'edit' ? 'Agents get the new wording from their next read.' : 'Change the wording if you like. What you save here is what agents get.', 'meta'))
+    const add = ([l, i]) => { f.append(l); return i }
+    const now = draft || r
+    s = add(field('Rule', now.statement, true, r.statement)); p = add(field('Prevents', now.prevents, true, r.prevents))
+    const set = E('fieldset'); set.append(E('legend', 'Stages'))
+    boxes = STAGES.map(x => { const l = E('label'), c = document.createElement('input'); c.type = 'checkbox'; c.value = x; c.defaultChecked = r.stages.includes(x); c.checked = now.stages.includes(x); l.append(c, x); set.append(l); return c })
+    f.append(set)
+    scope = add(field('Where: everywhere, or one project', now.scope, false, r.scope))
+  }
+  const [wl, why] = field(words ? 'Why (optional)' : 'Why? Agents see this, so it is not proposed again', draft ? draft.why : '', true, ''); f.append(wl)
+  const err = E('p', '', 'bad'); err.setAttribute('role', 'alert'); f.append(err)
+  buttons(f, LABEL[action], close)
+  const seen = draft ? draft.seen : r.last_event; draft = null
+  f.onsubmit = async ev => {
+    ev.preventDefault()
+    const body = { token, id: r.id, seen, action: action == 'decline' ? 'retire' : action, why: why.value }
+    if (words) Object.assign(body, { statement: s.value, prevents: p.value, scope: scope.value, stages: boxes.filter(c => c.checked).map(c => c.value) })
+    const go = f.querySelector('[type=submit]'); go.disabled = true
+    let v
+    try { v = await post('/decide', body) } catch (e) { go.disabled = false; err.textContent = e.message; if (!token) { draft = body; draw() } return }
+    // The decision is recorded. Close its form and show the new list, even if reading it fails once.
+    open = null; message = [v.message, 'good']
+    try { await load() } catch { last = '' }
+    draw()
+  }
+  return f
+}
+
+function place(text) {
+  const m = text.match(/^([\w.-]+\/[\w.-]+)#(\d+)$/), url = /^https?:\/\//.test(text) ? text : m ? `https://github.com/${m[1]}/pull/${m[2]}` : null
+  if (!url) return E('b', text)
+  const a = E('a', text); a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer'; return a
+}
+function items(title, rows, make, fold) {
+  if (!rows.length) return []
+  const ul = E('ul'); rows.forEach(x => { const li = E('li'); li.append(...make(x)); ul.append(li) })
+  if (!fold) return [E('h3', `${title} (${rows.length})`), ul]
+  const d = E('details'); d.append(E('summary', `${title} (${rows.length})`), ul); return [d]
+}
+const KIND = { proposed: 'Proposed', reworded: 'Reworded', evidence: 'Evidence added', argued: 'Argued', applied: 'Applied', hindered: 'Got in the way', activated: 'Made active', edited: 'Edited', retired: 'Retired' }
+function card(r) {
+  const a = E('article')
+  a.append(E('p', `${r.key} · ${r.scope == 'everywhere' ? 'Everywhere' : 'Only ' + r.scope} · ${r.stages.join(', ')}`, 'meta'), E('h2', r.statement))
+  a.append(E('p', 'Prevents: ' + r.prevents))
+  if (r.state != 'proposed' || r.applied.length + r.hindered.length) a.append(E('p', `Applied ${r.applied.length} times, got in the way ${r.hindered.length} times.`, 'meta'))
+  if (r.why) a.append(E('h3', 'Why it was proposed'), E('p', r.why))
+  if (r.floor_post) a.append(E('p', `From Floor post #${r.floor_post}, by ${r.proposed_by}`, 'meta'))
+  const text = x => x.what ? [place(x.where), ' ' + x.what] : [place(x.where)]
+  a.append(...items('Evidence', r.evidence, text, r.evidence.length > 5), ...items('Arguments', r.arguments, x => [E('b', x.by), ' ' + x.text]))
+  a.append(...items('Got in the way', r.hindered, x => [E('b', x.on), ' ' + x.note]), ...items('Applied', r.applied, x => [E('b', x.on), ' ' + x.note], true))
+  a.append(...items('History', r.history, h => [`${KIND[h.kind]} by ${h.by}, ${when(h.at)}` + (h.unsigned ? '. NOT SIGNED BY YOU, IGNORED' : '') + (h.data.why && h.kind != 'proposed' ? `: ${h.data.why}` : '') + (h.data.statement ? ` “${h.data.statement}”` : '')], true))
+  if (open && open.id == r.id) a.append(decision(r, open.action))
+  else {
+    const row = E('div', null, 'act')
+    const does = { proposed: [['activate', 'Make active'], ['decline', 'Decline']], active: [['edit', 'Edit'], ['retire', 'Retire']], retired: [['activate', 'Make active again']] }[r.state]
+    does.forEach(([k, name], i) => { const b = E('button', name, i || r.state != 'proposed' ? '' : 'main'); b.setAttribute('aria-label', `${name}: ${r.key}`); b.onclick = () => { open = { id: r.id, action: k }; draft = null; say(); draw() }; row.append(b) })
+    a.append(row)
+  }
+  return a
+}
+const n = s => data.rules.filter(r => r.state == s).length
+// Only what the server has just said: a click while it is away must not bring an old "Unlocked" back. One missed
+// answer is not worth a word, because a restart is that short.
+function sum() {
+  $('sum').textContent = missed > 1 || !data ? 'Not connected. The rulebook is not running, or is being updated.' : `${n('active')} active, ${n('proposed')} waiting for you, ${n('retired')} retired${token ? '. Unlocked' : data.passphrase_chosen ? '. Locked' : ''}`
+}
+function draw() {
+  // Whoever came by the link sets the passphrase first, also when there is no rule to decide yet.
+  if (setup && !data.passphrase_chosen && !open) open = { id: 0 }
+  sum()
+  const tab = (s, name) => { const b = E('button', `${name} (${n(s)})`); b.setAttribute('aria-pressed', state == s); b.onclick = () => { state = s; open = draft = null; say(); draw() }; return b }
+  const pick = document.createElement('select'); pick.setAttribute('aria-label', 'Project')
+  for (const p of ['', ...new Set(data.rules.map(r => r.scope))]) { const o = E('option', p == '' ? 'Every project' : p == 'everywhere' ? 'Everywhere only' : p); o.value = p; pick.append(o) }
+  pick.value = project; pick.onchange = () => { project = pick.value; open = draft = null; draw() }
+  $('nav').replaceChildren(tab('proposed', 'Waiting for you'), tab('active', 'Active'), tab('retired', 'Retired'), pick)
+  const show = data.rules.filter(r => r.state == state && (!project || r.scope == project))
+  $('list').replaceChildren(...(open && open.id == 0 ? [askPassphrase(() => { open = null; say('Your passphrase is set, and this page is unlocked.', 'good'); draw() })] : []),
+    ...(show.length ? show.map(card) : [E('p', 'Nothing here.')]))
+  note()
+  const first = document.querySelector('form input,form textarea'); if (first) first.focus()
+  settle()
+}
+
+// Tell the server when a person types or clicks, so that an update waits for them. The page's own timer is not use.
+let told = { at: 0, unsent: false }, later = 0
+const unsent = () => !!draft || [...document.querySelectorAll('form input, form textarea')].some(i => i.type == 'checkbox' ? i.checked != i.defaultChecked : i.value != i.defaultValue)
+async function report() {
+  clearTimeout(later); later = 0
+  const was = told, now = { at: Date.now(), unsent: unsent() }
+  told = now
+  // Not told: `unsent` stays as it was, so that the timer tries again to say the text is gone.
+  try { await post('/use', { unsent: now.unsent }) } catch { if (told == now) told = { at: now.at, unsent: was.unsent } }
+}
+function used() {
+  settle()
+  const wait = told.at + 60000 - Date.now()
+  if (wait <= 0) report()
+  // Within a minute of the last report, one more when the minute ends, if there is something new to say.
+  else if (!later) later = setTimeout(() => { later = 0; if (unsent() != told.unsent) report() }, wait)
+}
+function settle() { if (told.unsent && !unsent()) report() }
+document.addEventListener('input', used)
+document.addEventListener('click', used)
+// Closing the page clears what was typed in it.
+addEventListener('pagehide', () => { if (told.unsent) navigator.sendBeacon('/use', new Blob(['{"unsent":false}'], { type: 'application/json' })) })
+
+async function load() {
+  const mine = token
+  const r = await fetch('/rules', mine ? { headers: { 'X-Rulebook-Unlock': mine } } : {})
+  if (!r.ok) throw Error(r.status)
+  const t = await r.text()
+  missed = 0
+  // The server has locked: it was restarted, idle for too long, or unlocked from another page. An open form
+  // stays as it is. An answer to a question from before this page unlocked says nothing about it now.
+  // A server from before 0.2.4 does not say. If one did confirm this token, an older version was put back since,
+  // and knows nothing of it. A token that was never confirmed may be from that older one, and is kept.
+  if (mine && mine == token) {
+    const { unlocked } = JSON.parse(t)
+    if (unlocked) confirmed = mine
+    else if (unlocked === false || confirmed == mine) token = ''
+  }
+  if (t != last) { data = JSON.parse(t); last = t; return true }
+}
+// An open form is never redrawn under the person typing in it.
+async function tick() { try { if (await load() && !open) draw(); else sum(); settle() } catch { missed++; sum() } }
+addEventListener('hashchange', arrive)
+arrive().then(tick); setInterval(tick, 4000)
+</script>
+</html>
