@@ -340,7 +340,7 @@ impl Server {
         let ours = match self.records() {
             // Only the file is held against it. A trial of a copy knows this Mac from its start line alone.
             Ok(ours) => match told.as_ref().zip(ours.as_ref()).map_or(Ok(()), |(f, m)| f.fits(m)) {
-                Ok(()) => ours.or_else(|| self.mac.clone()),
+                Ok(()) => self.this_mac(ours),
                 Err(e) => return unclear(e),
             },
             Err(_) if asked == "GET /health" => return self.health(),
@@ -400,8 +400,12 @@ impl Server {
 
     /// This Mac, if it has the records for others. An error if it is joined to one that has.
     fn ours(&self) -> Result<Option<Mac>, millryte::Stop> {
-        // The file first: it is read each time, and a name can have changed since the app started this.
-        Ok(self.records()?.or_else(|| self.mac.clone()))
+        Ok(self.this_mac(self.records()?))
+    }
+
+    /// The file first: it is read each time, and a name can have changed since the app started this.
+    fn this_mac(&self, file: Option<Mac>) -> Option<Mac> {
+        file.or_else(|| self.mac.clone())
     }
 
     fn records(&self) -> Result<Option<Mac>, millryte::Stop> {
