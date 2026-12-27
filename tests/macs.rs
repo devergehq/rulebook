@@ -59,8 +59,17 @@ fn cmd(b: &Book, caller: Option<&str>) -> Command {
 }
 
 fn run(b: &Book, caller: Option<&str>, args: &[&str]) -> (i32, String) {
-    let o = cmd(b, caller).args(args).output().unwrap();
-    (o.status.code().unwrap(), String::from_utf8([o.stdout, o.stderr].concat()).unwrap())
+    let mut c = cmd(b, caller).args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    // A page that should have been refused would run for ever.
+    let start = std::time::Instant::now();
+    while c.try_wait().unwrap().is_none() {
+        if start.elapsed().as_secs() >= 20 {
+            c.kill().unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let o = c.wait_with_output().unwrap();
+    (o.status.code().unwrap_or(-1), String::from_utf8([o.stdout, o.stderr].concat()).unwrap())
 }
 
 fn ok(b: &Book, caller: &Value, args: &[&str]) -> String {
@@ -530,7 +539,7 @@ fn many_at_once_take_over_one_store() {
 /// An agent's MCP server of the version before that is still running when this one takes over the store.
 #[test]
 #[ignore = "needs the version before"]
-fn going_back_or_on_an_older_server_that_has_the_store_open_does_no_harm() {
+fn looking_back_an_older_server_with_the_store_open_does_no_harm() {
     let old = std::env::var("RULEBOOK_OLD").expect("RULEBOOK_OLD");
     let b = Book::new();
     std::fs::copy("tests/made-by-0.1.3.db", b.db()).unwrap();
@@ -552,7 +561,7 @@ fn going_back_or_on_an_older_server_that_has_the_store_open_does_no_harm() {
 /// `RULEBOOK_OLD` is the rulebook of the version before. The same calls in both, on a Mac that was never joined.
 #[test]
 #[ignore = "needs the version before"]
-fn going_back_is_not_needed_to_see_that_nothing_changed_in_normal_mode() {
+fn looking_back_nothing_changed_on_a_mac_that_never_joined() {
     let old = std::env::var("RULEBOOK_OLD").expect("RULEBOOK_OLD");
     let play = |program: &str| {
         let b = Book::new();
