@@ -66,7 +66,8 @@ session: `bakery/9f2c1a7b on Laptop`. This follows Millryte's agreement between 
 
 - **Who calls** is one JSON object from Millryte, in `MILLRYTE_CALLER` for a command and an agent tool, and in the header
   `Millryte-Caller` for the page. With it, the rulebook's own folder and environment say nothing. One that cannot be read
-  is refused (78, `isError`, or 400) and never taken for a call from here.
+  is refused (78, `isError`, or 400) and never taken for a call from here. So is one that says it is from here and names another Mac,
+  or the other way round.
 - **Deciding** still takes the page and the passphrase. A Mac without the right to sign off is refused with 403 for all that
   leads to a decision, and its page says so in place of the buttons. No command and no agent tool decides.
 - **On a joined Mac** nothing opens a store: a command ends with 78, also when `~/.millryte/mac.json` cannot be read. An MCP
@@ -85,7 +86,9 @@ up to 0.2.6 refuses this store and changes nothing. To go back to one, end every
 
     sqlite3 ~/.rulebook/rulebook.db "BEGIN; DROP TABLE callers; DROP TABLE macs; PRAGMA user_version=1; COMMIT;"
 
-Every rule, decision, proposal, argument and use stays, the ones made since as well. Only which Mac they came from is lost.
+Every rule, decision, proposal, argument and use stays, the ones made since as well. Only which Mac they came from is lost, and
+for good: if a newer rulebook takes the store again, all of them count as rows from before. They then show the Mac that has the
+records at that time, also those that another Mac made.
 
 ## Run by the Millryte app
 

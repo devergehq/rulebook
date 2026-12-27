@@ -60,10 +60,11 @@ fn cmd(b: &Book, caller: Option<&str>) -> Command {
 
 fn run(b: &Book, caller: Option<&str>, args: &[&str]) -> (i32, String) {
     let mut c = cmd(b, caller).args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    // A page that should have been refused would run for ever.
+    // A page that should have been refused would run for ever. Long, because macOS can take many seconds to look at a
+    // program or script before its first run.
     let start = std::time::Instant::now();
     while c.try_wait().unwrap().is_none() {
-        if start.elapsed().as_secs() >= 20 {
+        if start.elapsed().as_secs() >= 60 {
             c.kill().unwrap();
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -232,15 +233,40 @@ fn without_an_object_the_mac_with_the_records_says_which_it_is() {
     assert_eq!(a["from"]["mac_id"], TOWER);
 
     // The records move. Old rows stay with the first Mac, and new ones are of the new one.
-    write_role(&b, r#"{"format":1,"role":"records","id":"b0b0","name":"Studio","macs":[]}"#);
+    write_role(
+        &b,
+        &format!(r#"{{"format":1,"role":"records","id":"{}","name":"Studio","macs":[]}}"#, "b0b0".repeat(16)),
+    );
     run(&b, None, &["argue", "R1", "y"]);
     let r = b.show(1);
     assert_eq!((&r["proposed_from"]["mac"], &r["arguments"][0]["from"]["mac"]), (&json!("Tower"), &json!("Tower")));
     assert_eq!(r["arguments"][1]["from"]["mac"], "Studio");
     let steal = "UPDATE macs SET first=NULL WHERE first=1";
     assert!(
-        b.sql(steal).is_err() && b.sql("DELETE FROM callers").is_err() && b.sql("UPDATE callers SET mac='x'").is_err()
+        b.sql(steal).is_err()
+            && b.sql("PRAGMA foreign_keys=OFF; DELETE FROM macs").is_err()
+            && b.sql("DELETE FROM callers").is_err()
+            && b.sql("UPDATE callers SET mac='x'").is_err()
     );
+}
+
+#[test]
+fn an_event_is_not_kept_without_the_mac_it_came_from() {
+    let b = Book::new();
+    role(&b, "records");
+    ok(&b, &laptop(), &PROPOSE);
+    let p = b.serve();
+    let t = p.choose();
+    b.sql("CREATE TRIGGER broken BEFORE INSERT ON callers BEGIN SELECT RAISE(ABORT,'broken on purpose'); END").unwrap();
+    let had = rows(&b.db());
+    for args in [&["argue", "R1", "x"][..], &PROPOSE, &["reword", "R1", "--statement", "Uno"], &["name", "x", "bakery"]]
+    {
+        let (code, said) = run(&b, Some(&laptop().to_string()), args);
+        assert!(code == 1 && said.contains("broken on purpose"), "{args:?}: {code} {said}");
+    }
+    let (code, said) = p.post("/decide", decision(&b, &t, "activate"));
+    assert!(code != 200 && said.contains("broken on purpose"), "{code} {said}");
+    assert_eq!(rows(&b.db()), had);
 }
 
 // ---- refused, and never taken for a call from here
@@ -256,6 +282,7 @@ fn unreadable() -> Vec<String> {
         bad(json!({ "format": null })),
         bad(json!({ "mac": null })),
         bad(json!({ "mac": "" })),
+        bad(json!({ "mac": "3b6a" })),
         bad(json!({ "here": null })),
         bad(json!({ "sign_off": "true" })),
     ]
@@ -275,6 +302,53 @@ fn a_caller_that_cannot_be_read_is_refused_before_the_store() {
         assert!(said.1 && said.0.contains("MILLRYTE_CALLER"), "{object}: {said:?}");
     }
     assert!(!b.db().exists(), "no store was made");
+}
+
+/// Agreement, addition A5: `here` and the id must agree with `mac.json`.
+#[test]
+fn a_call_from_here_names_this_mac_and_one_from_elsewhere_does_not() {
+    let here = |here: bool, mac: &str| with(laptop(), json!({ "here": here, "mac": mac, "sign_off": true }));
+    let wrong = [here(true, LAPTOP), here(false, TOWER)];
+    let b = Book::new();
+    role(&b, "records");
+    for o in &wrong {
+        for args in COMMANDS.iter().chain([&["guide"][..]].iter()) {
+            let (code, said) = run(&b, Some(&o.to_string()), args);
+            assert!(code == 78 && said.contains("MILLRYTE_CALLER"), "{o} {args:?}: {code} {said}");
+        }
+        let (said, refused) = Mcp::start(&b, Some(&o.to_string())).call("rulebook_list", json!({}));
+        assert!(refused && said.contains("MILLRYTE_CALLER"), "{o}: {said}");
+    }
+    assert!(!b.db().exists(), "no store was made");
+
+    ok(&b, &laptop(), &PROPOSE);
+    let p = b.serve();
+    let t = p.choose();
+    let had = (rows(&b.db()), count(&b, "SELECT count(*) FROM macs"));
+    for o in &wrong {
+        for (method, path) in [("GET", "/rules"), ("POST", "/use"), ("POST", "/decide")] {
+            let (code, said) = asked(&p, method, path, &header(o), &decision(&b, &t, "activate"));
+            assert!(code == 400 && said.contains("which Mac asks"), "{o} {path}: {code} {said}");
+        }
+        assert_eq!(run(&b, Some(&o.to_string()), &["argue", "R1", "x"]).0, 78);
+        assert!(Mcp::start(&b, Some(&o.to_string())).call("rulebook_argue", json!({ "rule": "R1", "text": "x" })).1);
+    }
+    assert_eq!((rows(&b.db()), count(&b, "SELECT count(*) FROM macs")), had);
+    for o in [here(true, TOWER), here(false, LAPTOP)] {
+        ok(&b, &o, &["argue", "R1", "x"]);
+        assert!(!Mcp::start(&b, Some(&o.to_string())).call("rulebook_list", json!({})).1);
+        assert_eq!(asked(&p, "GET", "/rules", &header(&o), &json!({})).0, 200);
+    }
+    // In safe mode `mac.json` is not read, so there is nothing to agree with. The page is in millryte.rs.
+    for o in [here(true, TOWER), here(false, LAPTOP), here(true, LAPTOP), here(false, TOWER)] {
+        let safe = |args: &[&str]| {
+            let mut c = cmd(&b, Some(&o.to_string()));
+            c.env("MILLRYTE_SAFE_MODE", "1").env("HOME", b.0.path().join("home")).args(args);
+            c
+        };
+        assert!(safe(&["list"]).output().unwrap().status.success(), "{o}");
+        assert!(!Mcp::with(safe(&["mcp"])).call("rulebook_list", json!({})).1, "{o}");
+    }
 }
 
 #[test]
@@ -302,6 +376,9 @@ fn a_page_request_that_does_not_say_clearly_who_asks_is_refused() {
         let h = header(&laptop()).replace("Millryte-Caller", name);
         assert_eq!(asked(&p, "POST", "/decide", &h, &decision(&b, &t, "activate")).0, 403, "{name:?}");
     }
+    // Cut off before the header that says who asks.
+    let (code, said) = p.raw(&format!("GET /rules HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n", p.1));
+    assert!(code == 400 && said.contains("did not arrive whole"), "{code} {said}");
     assert_eq!(rows(&b.db()), had);
 }
 
@@ -320,6 +397,7 @@ fn a_joined_mac_opens_no_store() {
     ];
     let object = tower().to_string();
     for text in texts {
+        let text = &text.replace("3b6a", LAPTOP).replace("c01d", TOWER);
         write_role(&b, text);
         for caller in [None, Some(object.as_str())] {
             for args in COMMANDS {

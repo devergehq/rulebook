@@ -195,11 +195,13 @@ fn at_hand<'a>(store: &'a mut Option<Store>, who: &Caller) -> Res<&'a mut Store>
     Ok(store.insert(s))
 }
 
-/// `who` cannot be read: then every call is refused, but the session keeps its tools and is told why.
+/// `who` cannot be read, or this Mac has no records in use: then every call is refused, but the session keeps its tools and is told why.
 pub fn run(who: Result<Caller, millryte::Stop>) -> Res<()> {
     let mut store = None;
-    if let (Ok(who), Ok(_)) = (&who, millryte::has_the_records()) {
-        at_hand(&mut store, who)?;
+    if let (Ok(who), Ok(ours)) = (&who, millryte::has_the_records()) {
+        if who.clone().or_here(ours).is_ok() {
+            at_hand(&mut store, who)?;
+        }
     }
     let mut out = std::io::stdout();
     for line in std::io::stdin().lock().lines() {

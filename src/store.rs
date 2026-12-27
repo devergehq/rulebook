@@ -49,6 +49,7 @@ CREATE TRIGGER callers_no_update BEFORE UPDATE ON callers BEGIN SELECT RAISE(ABO
 CREATE TRIGGER callers_no_delete BEFORE DELETE ON callers BEGIN SELECT RAISE(ABORT,'history is append-only'); END;
 CREATE TRIGGER macs_first_stays BEFORE UPDATE OF mac, first ON macs WHEN OLD.first=1
   BEGIN SELECT RAISE(ABORT,'the first Mac stays the first'); END;
+CREATE TRIGGER macs_no_delete BEFORE DELETE ON macs BEGIN SELECT RAISE(ABORT,'history is append-only'); END;
 ";
 
 /// What a rule says. The user signs exactly this.
@@ -193,7 +194,8 @@ fn fits(found: i64) -> Result<(), Refused> {
 impl Store {
     /// The way in for every command, tool and page. Not on a joined Mac, where nothing is made either.
     pub fn open(who: Caller) -> Res<Self> {
-        millryte::has_the_records()?;
+        // Before the store, so that a refusal does not make one.
+        let who = who.or_here(millryte::has_the_records()?)?;
         let mut s = Self::usual()?;
         s.called_by(who)?;
         Ok(s)
@@ -201,7 +203,7 @@ impl Store {
 
     /// Who writes from now on. For an open store it is asked again at each call, because the Mac can have been joined.
     pub fn called_by(&mut self, who: Caller) -> Res<()> {
-        let who = who.or_here(millryte::has_the_records()?);
+        let who = who.or_here(millryte::has_the_records()?)?;
         if let Some(f) = &who.0 {
             self.meet(&f.mac, f.here)?;
         }

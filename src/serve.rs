@@ -310,7 +310,10 @@ impl Server {
     }
 
     fn answer(&mut self, req: &str) -> Answer {
-        let (head, body) = req.split_once("\r\n\r\n").unwrap_or((req, ""));
+        // Cut off, and what is missing can be the header that says who asks.
+        let Some((head, body)) = req.split_once("\r\n\r\n") else {
+            return plain("400 Bad Request", "the request did not arrive whole. Nothing was done");
+        };
         let asked = head.lines().next().unwrap_or("").rsplit_once(' ').map_or("", |l| l.0);
         let host = header(head, "host").unwrap_or("");
         if let Some((_, to)) = self.moved.as_ref().filter(|(m, _)| m.iter().any(|m| m == host)) {
@@ -328,14 +331,18 @@ impl Server {
             return plain("403 Forbidden", "open this at its own address, or at the name given to serve --hostname");
         };
         // Who asks. Without a word it is someone at this Mac. A word that cannot be read is never taken for none.
+        let unclear =
+            |e: String| plain("400 Bad Request", &format!("it is not clear which Mac asks: {e}. Nothing was done"));
         let told = match told(head) {
             Ok(told) => told,
-            Err(e) => {
-                return plain("400 Bad Request", &format!("it is not clear which Mac asks: {e}. Nothing was done"))
-            }
+            Err(e) => return unclear(e),
         };
-        let ours = match self.ours() {
-            Ok(ours) => ours,
+        let ours = match self.records() {
+            // Only the file is held against it. A trial of a copy knows this Mac from its start line alone.
+            Ok(ours) => match told.as_ref().zip(ours.as_ref()).map_or(Ok(()), |(f, m)| f.fits(m)) {
+                Ok(()) => ours.or_else(|| self.mac.clone()),
+                Err(e) => return unclear(e),
+            },
             Err(_) if asked == "GET /health" => return self.health(),
             Err(e) => return plain("503 Service Unavailable", &e.to_string()),
         };
@@ -393,7 +400,12 @@ impl Server {
 
     /// This Mac, if it has the records for others. An error if it is joined to one that has.
     fn ours(&self) -> Result<Option<Mac>, millryte::Stop> {
-        Ok(self.mac.clone().or(millryte::has_the_records()?))
+        // The file first: it is read each time, and a name can have changed since the app started this.
+        Ok(self.records()?.or_else(|| self.mac.clone()))
+    }
+
+    fn records(&self) -> Result<Option<Mac>, millryte::Stop> {
+        millryte::has_the_records_as(self.mac.as_ref())
     }
 
     /// For the page that asks with its own token, and no other. Asking is not use, so it still locks when idle.
@@ -473,7 +485,7 @@ impl Server {
         let mut v = json!({ "agreement": 1, "tool": "rulebook", "version": env!("CARGO_PKG_VERSION"), "status": "ok",
             "pid": std::process::id(), "safe_mode": millryte::safe_mode(), "changes": self.changes,
             "last_use": self.last_use, "unsent": self.unsent });
-        let here = millryte::has_the_records().map_err(crate::Error::from);
+        let here = self.records().map_err(crate::Error::from);
         match here.and_then(|_| self.store.health()).and_then(|s| Ok((s, owner::set_at(&self.store.db)?))) {
             Ok((store, set_at)) => {
                 v["store"] = store;

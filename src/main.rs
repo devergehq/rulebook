@@ -174,13 +174,16 @@ fn run(cli: Cli) -> Res<()> {
     let who = who?;
     if let Cmd::Guide = cli.cmd {
         // It needs no store. But the first call on the Mac with the records is noted, whichever it is.
-        let here = || matches!(millryte::has_the_records(), Ok(Some(_)));
-        if who.0.as_ref().map_or_else(here, |f| f.here) {
-            Store::open(who)?;
+        if let Ok(ours) = millryte::has_the_records() {
+            let who = who.or_here(ours)?;
+            if who.0.as_ref().is_some_and(|f| f.here) {
+                Store::open(who)?;
+            }
         }
         print!("{GUIDE}");
         return Ok(());
     }
+    let who = who.or_here(millryte::has_the_records()?)?;
     if let (Cmd::Serve { .. }, Some(f)) = (&cli.cmd, who.0.as_ref().filter(|f| !f.here)) {
         return Err(format!("the page is not opened for another Mac: {} has it at its own address", f.mac.name).into());
     }

@@ -509,9 +509,13 @@ fn while_changes_are_off_nothing_is_decided() {
 
 // ---- several Macs. The rest is in macs.rs
 
+fn key(short: &str) -> String {
+    short.repeat(16)
+}
+
 #[test]
 fn the_app_says_which_mac_this_is_and_the_page_notes_it_before_anything_else() {
-    let tower = json!({ "mac": { "id": "c01d", "name": "Tower" } });
+    let tower = json!({ "mac": { "id": key("c01d"), "name": "Tower" } });
     let b = Book::new();
     b.propose("One", "build", "everywhere");
     let app = App::new(&b, json!({}));
@@ -520,17 +524,19 @@ fn the_app_says_which_mac_this_is_and_the_page_notes_it_before_anything_else() {
     assert!(b.show(1).get("proposed_from").is_none());
 
     // While an update may put the store back, nothing is written.
+    let before = bytes(&b.db());
     let mut app = App::new(&b, json!({ "mac": tower["mac"], "changes": false }));
     assert_eq!(app.health()["old_rows_mac"], json!(null));
+    assert!(before == bytes(&b.db()), "the store is unchanged");
     app.say(r#"{"changes":true}"#);
-    soon("it is noted", || app.health()["old_rows_mac"] == "c01d");
+    soon("it is noted", || app.health()["old_rows_mac"] == key("c01d"));
     drop(app);
     assert_eq!(b.show(1)["proposed_from"]["mac"], "Tower");
 
     // Moved twice since: the old rows stay with the first.
     for (id, name) in [("b0b0", "Studio"), ("cafe", "Newer")] {
-        let app = App::new(&b, json!({ "mac": { "id": id, "name": name } }));
-        assert_eq!(app.health()["old_rows_mac"], "c01d");
+        let app = App::new(&b, json!({ "mac": { "id": key(id), "name": name } }));
+        assert_eq!(app.health()["old_rows_mac"], key("c01d"));
         assert_eq!(b.show(1)["proposed_from"]["mac"], "Tower");
     }
     let (code, why) = App::new(&b, json!({ "mac": { "name": "Tower" } })).end();
@@ -546,6 +552,112 @@ fn the_app_says_which_mac_this_is_and_the_page_notes_it_before_anything_else() {
     let (code, why) = App::new(&b, json!({})).end();
     assert!(code == Some(78) && why.contains("Nothing was done"), "{why}");
     assert!(!b.db().exists());
+}
+
+/// What the app said at the start is not the last word: the file is read again for each request.
+#[test]
+fn a_page_of_the_app_looks_at_the_file_again() {
+    let b = Book::new();
+    b.propose("One", "build", "everywhere");
+    let app = App::new(&b, json!({ "mac": { "id": key("c01d"), "name": "Tower" } }));
+    let write = |v: Value| {
+        std::fs::create_dir_all(b.0.path().join(".millryte")).unwrap();
+        std::fs::write(b.0.path().join(".millryte/mac.json"), v.to_string()).unwrap();
+    };
+    write(json!({ "format": 1, "role": "records", "id": key("c01d"), "name": "Newer", "macs": [] }));
+    for _ in 0..2 {
+        assert!(app.get("/rules").2.contains(r#""mac":"Newer""#));
+        assert_eq!(b.show(1)["proposed_from"]["mac"], "Newer", "a command and the page keep the same name");
+    }
+    let tower = json!({ "id": key("c01d"), "name": "Tower" });
+    write(json!({ "format": 1, "role": "joined", "id": key("3b6a"), "name": "Laptop", "records": tower, "macs": [] }));
+    let before = bytes(&b.db());
+    assert_eq!(app.get("/rules").0, 503);
+    for path in ["/setup", "/choose", "/unlock", "/decide"] {
+        let (code, _, said) = app.post(path, json!({}));
+        assert!(code == 503 && said.contains("joined to Tower"), "{path}: {code} {said}");
+    }
+    assert!(before == bytes(&b.db()), "nothing was written");
+}
+
+/// Agreement, addition A8.
+#[test]
+fn the_app_and_the_file_name_the_same_mac_or_nothing_is_done() {
+    let b = Book::new();
+    let write = |id: &str| {
+        std::fs::create_dir_all(b.0.path().join(".millryte")).unwrap();
+        let v = json!({ "format": 1, "role": "records", "id": key(id), "name": "Tower", "macs": [] });
+        std::fs::write(b.0.path().join(".millryte/mac.json"), v.to_string()).unwrap();
+    };
+    let tower = json!({ "mac": { "id": key("c01d"), "name": "Tower" } });
+    write("b0b0");
+    let refused = || {
+        let (code, why) = App::new(&b, tower.clone()).end();
+        assert!(code == Some(78) && why.contains("another Mac"), "{why}");
+    };
+    refused();
+    assert!(!b.db().exists(), "no store was made");
+
+    write("c01d");
+    b.propose("One", "build", "everywhere");
+    let app = App::new(&b, tower.clone());
+    assert_eq!(app.health()["old_rows_mac"], key("c01d"));
+    write("b0b0");
+    let before = bytes(&b.db());
+    for path in ["/", "/rules", "/health"] {
+        assert_eq!(app.get(path).0, 503, "{path}");
+    }
+    assert_eq!(app.health()["status"], "failing");
+    for path in ["/use", "/decide"] {
+        assert_eq!(app.post(path, json!({})).0, 503, "{path}");
+    }
+    refused();
+    assert!(before == bytes(&b.db()), "nothing was written");
+    write("c01d");
+    assert_eq!(app.get("/health").0, 200);
+}
+
+/// Agreement, addition A4: a move starts the page on a copy, on a Mac that is still joined.
+#[test]
+fn a_copy_is_checked_on_a_joined_mac_and_stays_as_it_was() {
+    let b = Book::new();
+    b.propose("One", "build", "everywhere");
+    let old = App::new(&b, json!({ "mac": { "id": key("c01d"), "name": "Tower" } }));
+    assert_eq!(old.health()["old_rows_mac"], key("c01d"));
+    drop(old);
+    let folder = b.0.path().join("copy");
+    std::fs::create_dir(&folder).unwrap();
+    let db = folder.join("rulebook.db");
+    copy(&b.db(), &db);
+    std::fs::create_dir(b.0.path().join(".millryte")).unwrap();
+    let tower = json!({ "id": key("c01d"), "name": "Tower" });
+    let joined = json!({ "format": 1, "role": "joined", "id": key("b0b0"), "name": "Studio", "records": tower });
+    std::fs::write(b.0.path().join(".millryte/mac.json"), joined.to_string()).unwrap();
+    let files = || {
+        let mut all: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().path()).collect();
+        all.sort();
+        all.into_iter().map(|p| (p.clone(), std::fs::read(p).unwrap())).collect::<Vec<_>>()
+    };
+    let (before, original) = (files(), bytes(&b.db()));
+
+    let studio = json!({ "id": key("b0b0"), "name": "Studio" });
+    let mut c = b.cmd();
+    c.env("MILLRYTE_SAFE_MODE", "1").env("RULEBOOK_DB", &db);
+    let mut app = App::with(c, &b, json!({ "mac": studio, "changes": false, "hostname": null }));
+    assert_eq!(app.health()["old_rows_mac"], key("c01d"));
+    // `mac.json` is not read here, so any object is taken.
+    for (here, mac) in [(true, "b0b0"), (false, "c01d"), (true, "c01d"), (false, "b0b0")] {
+        let o = json!({ "format": 1, "mac": key(mac), "mac_name": "Any", "here": here, "sign_off": false });
+        let req = format!("GET /rules HTTP/1.1\r\nHost: {}\r\nMillryte-Caller: {o}\r\n\r\n", app.own());
+        assert_eq!(ask(app.v4(), &req).0, 200, "{o}");
+    }
+    drop(app.input.take());
+    assert_eq!(app.end().0, Some(0));
+    assert!(files() == before, "the copy is as it was, and nothing is beside it");
+    assert!(bytes(&b.db()) == original, "the store it was copied from, too");
+    assert!(!b.0.path().join(".rulebook").exists(), "the usual store was not made");
+    // As it is usually started, it refuses.
+    assert_eq!(App::new(&b, json!({ "mac": studio, "changes": false })).end().0, Some(78));
 }
 
 // ---- the lock

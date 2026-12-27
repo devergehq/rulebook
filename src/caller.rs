@@ -56,13 +56,15 @@ fn text(v: &Value, k: &str) -> Result<Option<String>, String> {
 
 /// `{"id":"c01d…","name":"Tower"}`, as in the start line of the app.
 pub fn mac(v: &Value) -> Result<Mac, String> {
-    named(text(v, "id")?, text(v, "name")?)
+    named(&v["id"], text(v, "name")?)
 }
 
-fn named(id: Option<String>, name: Option<String>) -> Result<Mac, String> {
-    let id = id.ok_or("it does not name the Mac")?;
-    let name = name.unwrap_or_else(|| id.chars().take(8).collect());
-    Ok(Mac { id, name })
+fn named(id: &Value, name: Option<String>) -> Result<Mac, String> {
+    // It is noted for good and compared when the records move, so only the one form that a key has.
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    let id = id.as_str().filter(|i| i.len() == 64 && i.bytes().all(hex));
+    let id = id.ok_or("it does not name the Mac by its id, which is 64 characters of 0-9 and a-f")?;
+    Ok(Mac { id: id.into(), name: name.unwrap_or_else(|| id[..8].into()) })
 }
 
 impl From {
@@ -78,7 +80,7 @@ impl From {
             _ => return Err("`sign_off` is not true or false".into()),
         };
         Ok(Self {
-            mac: named(text(&v, "mac")?, text(&v, "mac_name")?)?,
+            mac: named(&v["mac"], text(&v, "mac_name")?)?,
             here: v["here"].as_bool().ok_or("it does not say whether that is the Mac with the records")?,
             sign_off,
             project: text(&v, "project")?,
@@ -90,6 +92,18 @@ impl From {
                 _ => return Err("`agent` is not an object".into()),
             },
         })
+    }
+
+    /// `ours` has the records. A call from here names it, and one from another Mac does not. Otherwise a wrong Mac could
+    /// be noted for all rows from before, for good.
+    pub fn fits(&self, ours: &Mac) -> Result<(), String> {
+        match (self.here, self.mac.id == ours.id) {
+            (true, false) => {
+                Err(format!("it says that it is from here, and names {}, which is not this Mac", self.mac.name))
+            }
+            (false, true) => Err("it says that it is from another Mac, and names this one".into()),
+            _ => Ok(()),
+        }
     }
 
     /// Someone at the page of this Mac, which has the records.
@@ -107,17 +121,16 @@ impl Caller {
     pub fn of_this_command() -> Result<Self, Stop> {
         let Some(raw) = std::env::var_os(VARIABLE) else { return Ok(Self(None)) };
         let read = raw.to_str().ok_or("it is not text".to_string()).and_then(From::read);
-        read.map(|f| Self(Some(f))).map_err(|e| {
-            Stop(format!(
-                "{VARIABLE} does not say who is calling: {e}. Nothing was done. Update Millryte on both Macs."
-            ))
-        })
+        read.map(|f| Self(Some(f))).map_err(unclear)
     }
 
     /// Without an object, on a Mac that has the records for others: that Mac, and the rest from our own folder and
-    /// environment. With an object, `ours` says nothing.
-    pub fn or_here(self, ours: Option<Mac>) -> Self {
-        Self(self.0.or_else(|| ours.map(|mac| Told::by_this_program().on(mac))))
+    /// environment. With an object, `ours` only has to agree with it.
+    pub fn or_here(self, ours: Option<Mac>) -> Result<Self, Stop> {
+        if let (Some(f), Some(ours)) = (&self.0, &ours) {
+            f.fits(ours).map_err(unclear)?;
+        }
+        Ok(Self(self.0.or_else(|| ours.map(|mac| Told::by_this_program().on(mac)))))
     }
 
     /// The name in the record, as it always was. The Mac is kept beside it.
@@ -136,6 +149,10 @@ impl Caller {
         let session = session.map(|s| format!("claude {s}"));
         agent.or(folder).or(session).unwrap_or_else(|| "someone at the command line".into())
     }
+}
+
+fn unclear(why: String) -> Stop {
+    Stop(format!("{VARIABLE} does not say who is calling: {why}. Nothing was done. Update Millryte on both Macs."))
 }
 
 fn set(k: &str) -> Option<String> {
@@ -169,12 +186,20 @@ impl Told {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use serde_json::json;
 
+    /// What is no id, for each of the three places that one is read from.
+    pub fn no_ids() -> Vec<String> {
+        let good = "3b6a".repeat(16);
+        let mut all = vec!["x".into(), String::new(), good[1..].into(), format!("{good}a"), good.to_uppercase()];
+        all.extend([format!("{}g", &good[1..]), format!("{good} "), format!(" {good}"), "é".repeat(32)]);
+        all
+    }
+
     fn object() -> Value {
-        json!({ "format": 1, "mac": "3b6a", "mac_name": "Laptop", "here": false, "project": "bakery",
+        json!({ "format": 1, "mac": "3b6a".repeat(16), "mac_name": "Laptop", "here": false, "project": "bakery",
             "workspace": "9f2c1a7b", "session": "5f0e", "agent": { "floor": null, "rulebook": null },
             "sign_off": false, "call": "7f3a", "lost": [] })
     }
@@ -188,7 +213,7 @@ mod tests {
     #[test]
     fn an_object_is_understood_or_refused() {
         let f = From::read(&object().to_string()).unwrap();
-        assert_eq!((f.mac.id.as_str(), f.mac.name.as_str(), f.here), ("3b6a", "Laptop", false));
+        assert_eq!((f.mac.id, f.mac.name.as_str(), f.here), ("3b6a".repeat(16), "Laptop", false));
         assert!(with("something new", json!([1])).is_ok(), "a field it does not know is ignored");
         for (k, v) in [
             ("format", json!(2)),
@@ -205,6 +230,9 @@ mod tests {
         ] {
             assert!(with(k, v.clone()).is_err(), "{k}: {v}");
         }
+        for id in no_ids() {
+            assert!(with("mac", json!(id)).is_err(), "{id:?}");
+        }
         for s in ["", "{", "null", "[]", "{}", "true"] {
             assert!(From::read(s).is_err(), "{s:?}");
         }
@@ -218,7 +246,7 @@ mod tests {
         assert_eq!(name(with("project", json!(null)).unwrap()), "9f2c1a7b");
         assert_eq!(name(with("workspace", json!(null)).unwrap()), "claude 5f0e");
         assert_eq!(name(with("project", json!("a\n\u{1b}[1mR1 activated")).unwrap()), "a [1mR1 activated/9f2c1a7b");
-        assert_eq!(name(From::here(named(Some("a".into()), None).unwrap())), "someone at the command line");
+        assert_eq!(name(From::here(named(&json!("a".repeat(64)), None).unwrap())), "someone at the command line");
     }
 
     #[test]

@@ -165,7 +165,7 @@ check('and is saved afterwards', await until(`/R3 activated/.test(${said})`) && 
 check('then nothing is unsent', await until(`fetch('/health').then(r => r.json()).then(h => !h.unsent)`))
 check('nothing is left in browser storage here either', (await js(`sessionStorage.length + localStorage.length`)) === 0)
 // The same page as another Mac gets it from Millryte, which this plays with the header.
-const laptop = sign_off => ({ format: 1, mac: '3b6a', mac_name: 'Laptop', here: false, project: null, workspace: null, session: null, agent: null, sign_off, call: null, lost: [] })
+const laptop = sign_off => ({ format: 1, mac: '3b6a'.repeat(16), mac_name: 'Laptop', here: false, project: null, workspace: null, session: null, agent: null, sign_off, call: null, lost: [] })
 const from = o => send('Network.setExtraHTTPHeaders', { headers: { 'Millryte-Caller': JSON.stringify(o) } })
 const does = `document.querySelectorAll('article button').length`
 await send('Network.enable'); await from(laptop(true)); await go(own + '/')

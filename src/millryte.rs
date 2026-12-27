@@ -57,10 +57,28 @@ pub fn has_the_records() -> Result<Option<Mac>, Stop> {
     if safe_mode() || cfg!(test) {
         return Ok(None);
     }
-    // A program can be started without HOME, and must not take that for a Mac that was never joined.
-    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute()).or_else(users_home);
+    role(&mac_json(std::env::var_os("HOME"), users_home)?).map_err(Stop)
+}
+
+/// The same for a program that the app told at its start which Mac this is. If the file names another, neither is
+/// believed: a wrong Mac could be noted for good. The app reads the file anew and starts it again.
+pub fn has_the_records_as(told: Option<&Mac>) -> Result<Option<Mac>, Stop> {
+    let ours = has_the_records()?;
+    match (&ours, told) {
+        (Some(ours), Some(told)) if ours.id != told.id => Err(Stop(format!(
+            "Millryte started this for another Mac ({}) than its mac.json names now ({}). Nothing was done. It starts \
+             this again.",
+            told.name, ours.name
+        ))),
+        _ => Ok(ours),
+    }
+}
+
+/// A program can be started without HOME, and must not take that for a Mac that was never joined.
+fn mac_json(home: Option<std::ffi::OsString>, system: impl Fn() -> Option<PathBuf>) -> Result<PathBuf, Stop> {
+    let home = home.map(PathBuf::from).filter(|h| h.is_absolute()).or_else(system);
     let home = home.ok_or(Stop("it cannot be told whether this Mac has the records: no home folder".into()))?;
-    role(&home.join(".millryte/mac.json")).map_err(Stop)
+    Ok(home.join(".millryte/mac.json"))
 }
 
 fn role(file: &Path) -> Result<Option<Mac>, String> {
@@ -245,14 +263,17 @@ mod tests {
         let file = d.path().join("mac.json");
         assert_eq!(role(&file), Ok(None), "never joined");
         assert_eq!(role(&d.path().join("no/folder/mac.json")), Ok(None));
-        let records = r#"{"format":1,"role":"records","id":"c01d","name":"Tower","macs":[],"new":1}"#;
+        let id = "c01d".repeat(16);
+        let records =
+            r#"{"format":1,"role":"records","id":"c01d","name":"Tower","macs":[],"new":1}"#.replace("c01d", &id);
         let joined = r#"{"format":1,"role":"joined","id":"3b6a","name":"Laptop","records":{"id":"c01d","name":"Tower"},"macs":[]}"#;
+        let joined = joined.replace("c01d", &id);
         let with = |text: &str| {
             std::fs::write(&file, text).unwrap();
             role(&file)
         };
-        assert_eq!(with(records).unwrap().unwrap(), Mac { id: "c01d".into(), name: "Tower".into() });
-        assert!(with(joined).unwrap_err().contains("joined to Tower"));
+        assert_eq!(with(&records).unwrap().unwrap(), Mac { id: id.clone(), name: "Tower".into() });
+        assert!(with(&joined).unwrap_err().contains("joined to Tower"));
         for text in [
             "",
             "{",
@@ -263,9 +284,12 @@ mod tests {
             &records.replace("records", "spare"),
             &records.replace("\"id\"", "\"no\""),
             &joined.replace("records", "record"),
-            &joined.replace(r#"{"id":"c01d","name":"Tower"}"#, "null"),
+            &joined.replace(&format!(r#"{{"id":"{id}","name":"Tower"}}"#), "null"),
         ] {
             assert!(with(text).unwrap_err().contains("does not say whether"), "{text}");
+        }
+        for no in caller::tests::no_ids() {
+            assert!(with(&records.replace(&id, &no)).unwrap_err().contains("by its id"), "{no:?}");
         }
         std::fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink("nowhere", &file).unwrap();
@@ -274,6 +298,15 @@ mod tests {
         std::fs::create_dir(&file).unwrap();
         assert!(role(&file).is_err(), "a folder");
         assert!(users_home().is_some_and(|h| h.is_dir()));
+        let system = || Some(PathBuf::from("/u"));
+        let at = |home: Option<&str>| mac_json(home.map(Into::into), system).unwrap();
+        assert_eq!(at(Some("/h")), Path::new("/h/.millryte/mac.json"));
+        assert_eq!(
+            (at(None), at(Some("h"))),
+            (at(Some("/u")), at(Some("/u"))),
+            "without a usable HOME, the system is asked"
+        );
+        assert!(mac_json(None, || None).is_err(), "and if that knows none either, it is not taken for never joined");
     }
 
     #[test]

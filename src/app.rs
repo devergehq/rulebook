@@ -2,7 +2,7 @@
 //! hands it over, and says the rest in one line of JSON on standard input. When that input ends, so does this.
 //! The rules are in Millryte's tool agreement, version 1.
 use crate::caller::{self, Caller, Mac};
-use crate::millryte::{close_on_exec, is_copy_name, safe_mode, Stop, OWN};
+use crate::millryte::{self, close_on_exec, is_copy_name, safe_mode, Stop, OWN};
 use crate::serve::{self, Event, Server, Way};
 use crate::store::{Refused, Store};
 use serde_json::Value;
@@ -52,8 +52,11 @@ pub fn run() -> Ends {
         set
     };
     let refused = |e: &crate::Error| e.is::<Refused>() || e.is::<Stop>();
-    // The app removes the variable, and each request says who made it. One that is there all the same must be readable.
-    let store = Caller::of_this_command().map_err(crate::Error::from).and_then(|_| Store::open(Caller::default()));
+    // The app removes the variable, and each request says who made it. One that is there all the same must be right.
+    let store = Caller::of_this_command().map_err(crate::Error::from).and_then(|who| {
+        who.or_here(millryte::has_the_records_as(start.mac.as_ref())?)?;
+        Store::open(Caller::default())
+    });
     let store = store.map_err(|e| (if refused(&e) { 78 } else { 1 }, e.to_string()))?;
     let (tx, rx) = channel();
     let stopping = Arc::new(AtomicBool::new(false));
@@ -180,9 +183,15 @@ mod tests {
         assert_eq!(start_line(&named, false).unwrap().hostname.as_deref(), Some("app.rulebook.local"));
         let of_a_mac = |mac: &str| start_line(&good.replace("}", &format!(",\"mac\":{mac}}}")), false);
         assert_eq!(s.mac, None);
-        assert_eq!(of_a_mac(r#"{"id":"c01d","name":"Tower"}"#).unwrap().mac.unwrap().name, "Tower");
-        for bad in [r#"{"name":"Tower"}"#, "7", r#""c01d""#] {
+        assert_eq!(
+            of_a_mac(&format!(r#"{{"id":"{}","name":"Tower"}}"#, "c01d".repeat(16))).unwrap().mac.unwrap().name,
+            "Tower"
+        );
+        for bad in [r#"{"name":"Tower"}"#, r#"{"id":"c01d","name":"Tower"}"#, "7", r#""c01d""#] {
             assert!(of_a_mac(bad).is_err(), "{bad}");
+        }
+        for id in caller::tests::no_ids() {
+            assert!(of_a_mac(&format!(r#"{{"id":"{id}","name":"Tower"}}"#)).is_err(), "{id:?}");
         }
         for (from, to) in [
             ("{", ""),
