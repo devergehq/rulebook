@@ -1,5 +1,6 @@
 //! The SQLite store. A rule is the sum of its events, and events are append-only, so the history is
 //! the record itself. The user's decisions are signed; see `owner.rs`.
+use crate::caller::{Caller, From, Mac};
 use crate::owner::{self, Owner};
 use crate::render::By;
 use crate::{millryte, Res};
@@ -15,7 +16,7 @@ pub const EVERYWHERE: &str = "everywhere";
 pub const MAX_LINE: usize = 280;
 pub const MAX_ACTIVE: usize = 12;
 const MAX_TEXT: usize = 4_000;
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE rules (id INTEGER PRIMARY KEY, created_at TEXT NOT NULL DEFAULT (datetime('now')));
@@ -33,6 +34,22 @@ CREATE TRIGGER events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT
 CREATE TRIGGER events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'history is append-only'); END;
 CREATE TRIGGER rules_no_delete BEFORE DELETE ON rules BEGIN SELECT RAISE(ABORT,'history is append-only'); END;
 CREATE TRIGGER names_no_update BEFORE UPDATE ON names BEGIN SELECT RAISE(ABORT,'a name keeps its project'); END;
+";
+
+/// Version 2: which Mac an event came from. Beside the events and not in them, so no old row is touched and no
+/// signature is over anything new. Both tables stay empty on a Mac that was never joined with another.
+/// `first` marks the one Mac that everything without a row in `callers` belongs to.
+const MACS: &str = "
+CREATE TABLE macs (mac TEXT PRIMARY KEY, name TEXT NOT NULL, first INTEGER UNIQUE CHECK (first=1));
+CREATE TABLE callers (
+  event_id INTEGER UNIQUE REFERENCES events(id), name TEXT UNIQUE REFERENCES names(name),
+  mac TEXT NOT NULL REFERENCES macs(mac), project TEXT, workspace TEXT, session TEXT,
+  CHECK ((event_id IS NULL) <> (name IS NULL)));
+CREATE TRIGGER callers_no_update BEFORE UPDATE ON callers BEGIN SELECT RAISE(ABORT,'history is append-only'); END;
+CREATE TRIGGER callers_no_delete BEFORE DELETE ON callers BEGIN SELECT RAISE(ABORT,'history is append-only'); END;
+CREATE TRIGGER macs_first_stays BEFORE UPDATE OF mac, first ON macs WHEN OLD.first=1
+  BEGIN SELECT RAISE(ABORT,'the first Mac stays the first'); END;
+CREATE TRIGGER macs_no_delete BEFORE DELETE ON macs BEGIN SELECT RAISE(ABORT,'history is append-only'); END;
 ";
 
 /// What a rule says. The user signs exactly this.
@@ -57,6 +74,7 @@ pub struct Store {
     pub db: Connection,
     pub by: By,
     pub path: PathBuf,
+    who: Caller,
 }
 
 /// This store is not for this program, and trying again will not help.
@@ -124,23 +142,8 @@ fn alike(a: &str, b: &str) -> bool {
     small > 0 && a.intersection(&b).count() * 2 >= small
 }
 
-/// Who is calling, for the record. It stops mix-ups; it is not a login.
-pub fn caller() -> String {
-    let set = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    if let Some(n) = set("RULEBOOK_AGENT") {
-        return n.trim().to_string();
-    }
-    let here = std::env::current_dir().unwrap_or_default();
-    let parts: Vec<_> = here.iter().map(|c| c.to_string_lossy().into_owned()).collect();
-    if let Some(i) = parts.windows(2).position(|w| w[0] == ".allele" && w[1] == "sessions") {
-        if let (Some(p), Some(w)) = (parts.get(i + 2), parts.get(i + 3)) {
-            return format!("{p}/{w}");
-        }
-    }
-    set("CLAUDE_CODE_SESSION_ID").map_or("someone at the command line".into(), |c| format!("claude {c}"))
-}
-
-/// The Floor is reached through its own command, never through its database.
+/// The Floor is reached through its own command, never through its database. It is given our environment, and with it
+/// `MILLRYTE_CALLER`, so it knows the same caller.
 fn floor(args: &[&str]) -> Res<Value> {
     if millryte::safe_mode() {
         return Err("safe mode: the Floor is not contacted".into());
@@ -189,7 +192,26 @@ fn fits(found: i64) -> Result<(), Refused> {
 }
 
 impl Store {
-    pub fn open() -> Res<Self> {
+    /// The way in for every command, tool and page. Not on a joined Mac, where nothing is made either.
+    pub fn open(who: Caller) -> Res<Self> {
+        // Before the store, so that a refusal does not make one.
+        let who = who.or_here(millryte::has_the_records()?)?;
+        let mut s = Self::usual()?;
+        s.called_by(who)?;
+        Ok(s)
+    }
+
+    /// Who writes from now on. For an open store it is asked again at each call, because the Mac can have been joined.
+    pub fn called_by(&mut self, who: Caller) -> Res<()> {
+        let who = who.or_here(millryte::has_the_records()?)?;
+        if let Some(f) = &who.0 {
+            self.meet(&f.mac, f.here)?;
+        }
+        self.who = who;
+        Ok(())
+    }
+
+    fn usual() -> Res<Self> {
         let told = std::env::var_os("RULEBOOK_DB").map(PathBuf::from);
         let usual = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rulebook/rulebook.db"));
         if millryte::safe_mode() {
@@ -234,13 +256,37 @@ impl Store {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = version(&tx)?;
             fits(now)?;
-            if now < VERSION {
+            if now < 1 {
                 tx.execute_batch(SCHEMA)?;
+            }
+            if now < VERSION {
+                tx.execute_batch(MACS)?;
                 tx.execute_batch(&format!("PRAGMA user_version={VERSION};"))?;
             }
             tx.commit()?;
         }
-        Ok(Self { db, by: By::Command, path: path.into() })
+        Ok(Self { db, by: By::Command, path: path.into(), who: Caller::default() })
+    }
+
+    /// Keeps the newest name of a Mac, and once, which one the rows without a Mac belong to: the first that was seen
+    /// having the records. That one stays, also when the records move to another Mac.
+    pub fn meet(&self, mac: &Mac, here: bool) -> Res<()> {
+        let known = "SELECT count(*) FROM macs WHERE mac=?1 AND name=?2 AND (?3=0 OR EXISTS (SELECT 1 FROM macs WHERE first=1))";
+        // Looked at first, so that reading the rules writes nothing and waits for nobody.
+        if self.db.query_row(known, params![mac.id, mac.name, here], |r| r.get::<_, i64>(0))? > 0 {
+            return Ok(());
+        }
+        self.db.execute(
+            "INSERT INTO macs (mac,name) VALUES (?1,?2) ON CONFLICT(mac) DO UPDATE SET name=excluded.name",
+            [&mac.id, &mac.name],
+        )?;
+        if here {
+            self.db.execute(
+                "UPDATE macs SET first=1 WHERE mac=?1 AND NOT EXISTS (SELECT 1 FROM macs WHERE first=1)",
+                [&mac.id],
+            )?;
+        }
+        Ok(())
     }
 
     /// What `/health` reports: the version the store has now, and how much is in it. `active` counts only
@@ -288,7 +334,11 @@ impl Store {
         if now != p && (now != n || self.has_rules(&n)?) {
             return Err(format!("`{n}` already means `{now}`").into());
         }
-        self.db.execute("INSERT OR IGNORE INTO names VALUES (?1,?2,?3)", params![n, p, caller()])?;
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute("INSERT OR IGNORE INTO names VALUES (?1,?2,?3)", params![n, p, self.who.name()])? > 0 {
+            came_from(&tx, None, Some(&n), self.who.0.as_ref())?;
+        }
+        tx.commit()?;
         Ok(json!({ "message": format!("`{n}` now means the project `{p}`.") }))
     }
 
@@ -325,6 +375,7 @@ impl Store {
     /// nothing and is reported in `unsigned`.
     pub fn all(&self) -> Res<Vec<Value>> {
         let owner = owner::public_key(&self.db)?;
+        let from = self.origins()?;
         let mut last_sig = String::new();
         let mut rules: BTreeMap<i64, Value> = BTreeMap::new();
         let mut q = self.db.prepare("SELECT id,rule_id,at,by_whom,kind,data,sig FROM events ORDER BY id")?;
@@ -338,8 +389,19 @@ impl Store {
                     "stages": [], "scope": "", "evidence": [], "arguments": [], "applied": [], "hindered": [],
                     "history": [], "unsigned": 0, "floor_post": null, "why": "", "proposed_by": by })
             });
+            let from = from(id);
+            // Left out where no Mac is known, which is everywhere on a Mac that was never joined.
+            let place = |v: &mut Value, k: &str| {
+                if let Some(f) = &from {
+                    v[k] = f.clone();
+                }
+            };
+            if v["history"].as_array().is_some_and(|h| h.is_empty()) {
+                place(v, "proposed_from");
+            }
             let decision = matches!(kind.as_str(), "activated" | "edited" | "retired");
             let mut entry = json!({ "id": id, "at": at, "by": by, "kind": kind, "data": data });
+            place(&mut entry, "from");
             let counts = if decision {
                 let sig = sig.unwrap_or_default();
                 let payload = owner::payload(id, rule, &at, &kind, &raw, &last_sig);
@@ -362,6 +424,7 @@ impl Store {
                 let mut d = d.clone();
                 d["at"] = json!(at);
                 d["by"] = json!(by);
+                place(&mut d, "from");
                 d
             };
             // An agent's rewording counts only while the rule is a proposal, whatever order it arrived in.
@@ -394,6 +457,37 @@ impl Store {
             push(v, "history", entry);
         }
         Ok(rules.into_values().collect())
+    }
+
+    /// For each event, the Mac it came from, by its newest name, and the session as it was told.
+    fn origins(&self) -> Res<impl Fn(i64) -> Option<Value>> {
+        let mut q = self.db.prepare("SELECT mac,name,first FROM macs")?;
+        let mut first = None;
+        let mut names = BTreeMap::new();
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let (mac, name): (String, String) = (r.get(0)?, r.get(1)?);
+            if r.get::<_, Option<i64>>(2)?.is_some() {
+                first = Some(json!({ "mac": name, "mac_id": mac }));
+            }
+            names.insert(mac, name);
+        }
+        let sql = "SELECT event_id,mac,project,workspace,session FROM callers WHERE event_id IS NOT NULL";
+        let mut q = self.db.prepare(sql)?;
+        let mut rows = q.query([])?;
+        let mut told = BTreeMap::new();
+        while let Some(r) = rows.next()? {
+            let mac: String = r.get(1)?;
+            let t = |i| r.get::<_, Option<String>>(i);
+            let v = json!({ "mac": names.get(&mac), "mac_id": mac, "project": t(2)?, "workspace": t(3)?, "session": t(4)? });
+            told.insert(r.get::<_, i64>(0)?, v);
+        }
+        Ok(move |event: i64| told.get(&event).or(first.as_ref()).cloned())
+    }
+
+    /// The Mac that the rows without one belong to.
+    pub fn first_mac(&self) -> Res<Option<String>> {
+        Ok(self.db.query_row("SELECT mac FROM macs WHERE first=1", [], |r| r.get(0)).optional()?)
     }
 
     pub fn rule(&self, id: i64) -> Res<Value> {
@@ -438,7 +532,7 @@ impl Store {
 
     // ---- what agents do
 
-    fn add(&mut self, rule: Option<i64>, kind: &str, data: Value, by: &str) -> Res<i64> {
+    fn add(&mut self, rule: Option<i64>, kind: &str, data: Value) -> Res<i64> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = match rule {
             Some(id) => id,
@@ -449,8 +543,9 @@ impl Store {
         };
         tx.execute(
             "INSERT INTO events (rule_id,at,by_whom,kind,data) VALUES (?1,datetime('now'),?2,?3,?4)",
-            params![id, by, kind, data.to_string()],
+            params![id, self.who.name(), kind, data.to_string()],
         )?;
+        came_from(&tx, Some(tx.last_insert_rowid()), None, self.who.0.as_ref())?;
         tx.commit()?;
         Ok(id)
     }
@@ -490,7 +585,7 @@ impl Store {
         let why: String = p.why.trim().chars().take(MAX_TEXT).collect();
         let data = json!({ "statement": t.statement, "prevents": t.prevents, "stages": t.stages, "scope": t.scope,
             "why": why, "evidence": found, "floor_post": p.from_post });
-        let id = self.add(None, "proposed", data, &caller())?;
+        let id = self.add(None, "proposed", data)?;
         let mut message = format!("Proposed as R{id}. It is not in force until the user makes it active.");
         if let Some(post) = p.from_post {
             let text = format!("Proposed as rule R{id}: {} Add your evidence to R{id} in the rulebook, or argue against it there. The user decides.", t.statement);
@@ -540,19 +635,19 @@ impl Store {
             scope: old(&t.scope, "scope"),
         })?;
         let data = json!({ "statement": t.statement, "prevents": t.prevents, "stages": t.stages, "scope": t.scope });
-        self.add(Some(id), "reworded", data, &caller())?;
+        self.add(Some(id), "reworded", data)?;
         Ok(json!({ "message": format!("R{id} reworded. The old wording is in its history.") }))
     }
 
     pub fn add_evidence(&mut self, id: i64, text: &str) -> Res<Value> {
         self.rule(id)?;
-        self.add(Some(id), "evidence", evidence(text)?, &caller())?;
+        self.add(Some(id), "evidence", evidence(text)?)?;
         Ok(json!({ "message": format!("Evidence added to R{id}.") }))
     }
 
     pub fn argue(&mut self, id: i64, text: &str) -> Res<Value> {
         self.rule(id)?;
-        self.add(Some(id), "argued", json!({ "text": required("text", text, MAX_TEXT)? }), &caller())?;
+        self.add(Some(id), "argued", json!({ "text": required("text", text, MAX_TEXT)? }))?;
         Ok(json!({ "message": format!("Your argument is on R{id}, where the user decides.") }))
     }
 
@@ -563,7 +658,7 @@ impl Store {
             return Err(format!("R{id} is {}, so it is not in force", r["state"].as_str().unwrap_or("")).into());
         }
         let data = json!({ "on": required("on", on, 300)?, "note": required("note", note, 1000)? });
-        self.add(Some(id), if helped { "applied" } else { "hindered" }, data, &caller())?;
+        self.add(Some(id), if helped { "applied" } else { "hindered" }, data)?;
         Ok(
             json!({ "message": format!("Recorded on R{id}. Thank you: this is how the user learns which rules earn their place.") }),
         )
@@ -572,11 +667,25 @@ impl Store {
     // ---- what only the user does
 
     /// `seen` is the last event the page showed, so nobody signs a wording they have not read.
-    pub fn decide(&mut self, owner: &Owner, id: i64, action: &str, t: &Text, why: &str, seen: i64) -> Res<Value> {
+    /// `from`: the Mac whose page it was, if one is known. The server has made sure that it may.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide(
+        &mut self,
+        owner: &Owner,
+        from: Option<&From>,
+        id: i64,
+        action: &str,
+        t: &Text,
+        why: &str,
+        seen: i64,
+    ) -> Res<Value> {
         let r = self.rule(id)?;
         let state = r["state"].as_str().unwrap_or("").to_string();
         if r["last_event"] != seen {
             return Err("this rule changed while you were reading it. The page has the new version now".into());
+        }
+        if let Some(f) = from {
+            self.meet(&f.mac, f.here)?;
         }
         let why: String = why.trim().chars().take(MAX_TEXT).collect();
         let (kind, data) = match (action, state.as_str()) {
@@ -612,6 +721,7 @@ impl Store {
             "INSERT INTO events (id,rule_id,at,by_whom,kind,data,sig) VALUES (?1,?2,?3,'the user',?4,?5,?6)",
             params![next, id, at, kind, raw, sig],
         )?;
+        came_from(&tx, Some(next), None, from)?;
         tx.commit()?;
         Ok(json!({ "message": format!("R{id} {kind}.") }))
     }
@@ -638,6 +748,17 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// Notes where an event or a name came from, in the same step as the event itself.
+fn came_from(tx: &Connection, event: Option<i64>, name: Option<&str>, from: Option<&From>) -> Res<()> {
+    if let Some(f) = from {
+        tx.execute(
+            "INSERT INTO callers (event_id,name,mac,project,workspace,session) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![event, name, f.mac.id, f.project, f.workspace, f.session],
+        )?;
+    }
+    Ok(())
 }
 
 fn push(v: &mut Value, key: &str, item: Value) {

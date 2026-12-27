@@ -31,7 +31,7 @@ impl Seed {
     fn cmd(&self, first: &str) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_rulebook"));
         c.current_dir(self.0.path()).env("RULEBOOK_DB", self.db()).env("RULEBOOK_AGENT", "tester").arg(first);
-        c.env("RULEBOOK_FLOOR", self.0.path().join("floor"));
+        c.env("RULEBOOK_FLOOR", self.0.path().join("floor")).env("HOME", self.0.path()).env_remove("MILLRYTE_CALLER");
         c
     }
     /// R1 is active and R2 is proposed. The Floor is a stand-in with post #42.

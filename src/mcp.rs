@@ -1,5 +1,7 @@
 //! The rulebook as MCP tools: JSON-RPC, one message a line, on standard input and output.
 //! There is no tool that activates, edits or retires a rule, on purpose.
+use crate::caller::Caller;
+use crate::millryte;
 use crate::render::{self, By};
 use crate::store::{rule_id, Proposal, Store, Text};
 use crate::Res;
@@ -180,8 +182,27 @@ fn call(s: &mut Store, name: &str, a: &Value) -> Res<String> {
     Ok(render::text(&v, By::Tool))
 }
 
-pub fn run(mut s: Store) -> Res<()> {
+/// The store, looked for again at each call: this can run for days, and the Mac can be joined to another meanwhile.
+/// Then it lets go of the store it had, and says so.
+fn at_hand<'a>(store: &'a mut Option<Store>, who: &Caller) -> Res<&'a mut Store> {
+    let mut s = match store.take() {
+        Some(s) => s,
+        None => Store::open(who.clone())?,
+    };
+    // Its error drops the store.
+    s.called_by(who.clone())?;
     s.by = By::Tool;
+    Ok(store.insert(s))
+}
+
+/// `who` cannot be read, or this Mac has no records in use: then every call is refused, but the session keeps its tools and is told why.
+pub fn run(who: Result<Caller, millryte::Stop>) -> Res<()> {
+    let mut store = None;
+    if let (Ok(who), Ok(ours)) = (&who, millryte::has_the_records()) {
+        if who.clone().or_here(ours).is_ok() {
+            at_hand(&mut store, who)?;
+        }
+    }
     let mut out = std::io::stdout();
     for line in std::io::stdin().lock().lines() {
         let line = line?;
@@ -203,7 +224,12 @@ pub fn run(mut s: Store) -> Res<()> {
                     "ping" => Ok(json!({})),
                     "tools/list" => Ok(json!({ "tools": tools() })),
                     "tools/call" => {
-                        let (text, bad) = match call(&mut s, p["name"].as_str().unwrap_or(""), &p["arguments"]) {
+                        let (name, args) = (p["name"].as_str().unwrap_or(""), &p["arguments"]);
+                        let s = match &who {
+                            Ok(who) => at_hand(&mut store, who),
+                            Err(e) => Err(e.to_string().into()),
+                        };
+                        let (text, bad) = match s.and_then(|s| call(s, name, args)) {
                             Ok(t) => (t, false),
                             Err(e) => (e.to_string(), true),
                         };
