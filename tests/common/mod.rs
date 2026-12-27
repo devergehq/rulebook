@@ -13,6 +13,9 @@ use tempfile::TempDir;
 
 pub const PASS: &str = "correct horse battery";
 
+/// The way back from store 2 to store 1, as the README has it.
+pub const BACK: &str = "BEGIN; DROP TABLE callers; DROP TABLE macs; PRAGMA user_version=1; COMMIT;";
+
 pub struct Book(pub TempDir);
 
 /// A server run by hand, its port, and all it printed.
@@ -33,7 +36,10 @@ impl Book {
     }
     pub fn cmd(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_rulebook"));
+        // A home folder of its own, so that nothing depends on the Mac this runs on.
         c.current_dir(self.0.path())
+            .env("HOME", self.0.path())
+            .env_remove("MILLRYTE_CALLER")
             .env("RULEBOOK_DB", self.db())
             .env("RULEBOOK_AGENT", "tester")
             .env("RULEBOOK_FLOOR", self.0.path().join("floor"));

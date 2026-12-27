@@ -1,6 +1,7 @@
 //! The page where the user reads and decides. Reading is open to this machine. Deciding needs the
 //! passphrase, which gives that one browser tab a token until it has been idle for a while. Setting the
 //! first passphrase needs a one-time link, which only the Millryte app or a person at a terminal is given.
+use crate::caller::{self, From, Mac};
 use crate::millryte::now;
 use crate::owner::{self, Owner};
 use crate::store::{Store, Text};
@@ -58,6 +59,8 @@ pub struct Server {
     setup: Option<(String, Duration)>,
     last_use: Option<String>,
     unsent: bool,
+    /// This Mac, if the app said that it has the records for others. Otherwise `mac.json` is asked.
+    mac: Option<Mac>,
 }
 
 pub fn run(store: Store, port: u16, name: Option<String>) -> Res<()> {
@@ -71,7 +74,7 @@ pub fn run(store: Store, port: u16, name: Option<String>) -> Res<()> {
     if let Some(n) = &name {
         println!("and, through the local proxy, https://{n}");
     }
-    let mut server = Server::new(store, Way::Hand { port, hostname: name }, true);
+    let mut server = Server::new(store, Way::Hand { port, hostname: name }, true, None);
     if std::io::stdout().is_terminal() && owner::exists(&server.store.db)?.is_none() {
         println!(
             "Choose your passphrase with this link. It works once, in the next 30 minutes: {}",
@@ -158,6 +161,23 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim()))
 }
 
+/// The header in which Millryte says who asks, if it is there. Once, or it is not clear which one counts. A name with
+/// a space before the colon is the same name: other programs may read it as that.
+fn told(head: &str) -> Result<Option<From>, String> {
+    let named = head.lines().skip(1).filter_map(|l| l.split_once(':'));
+    let mut all = named.filter(|(k, _)| k.trim().eq_ignore_ascii_case(caller::HEADER));
+    match (all.next(), all.next()) {
+        (None, _) => Ok(None),
+        (Some((_, v)), None) => From::read(v.trim()).map(Some),
+        _ => Err("it is said twice".into()),
+    }
+}
+
+fn no_right(f: &From, tower: Option<&Mac>) -> String {
+    let tower = tower.map_or("the Mac with the rulebook", |m| &m.name);
+    format!("{} may not decide about rules. The right to sign off is switched on in Millryte on {tower}.", f.mac.name)
+}
+
 struct Answer {
     code: &'static str,
     kind: &'static str,
@@ -199,7 +219,7 @@ impl Answer {
 }
 
 impl Server {
-    pub fn new(store: Store, way: Way, changes: bool) -> Self {
+    pub fn new(store: Store, way: Way, changes: bool, mac: Option<Mac>) -> Self {
         let at = |p: u16| ["127.0.0.1", "localhost", "[::1]"].map(|h| format!("{h}:{p}"));
         let http = |h: &str| (h.to_string(), format!("http://{h}"));
         let (mut names, moved, mut base, hostname) = match way {
@@ -221,7 +241,9 @@ impl Server {
             names.push((n.clone(), format!("https://{n}")));
         }
         let (session, link, setup) = (None, None, None);
-        Self { store, session, names, moved, base, changes, link, setup, last_use: None, unsent: false }
+        let s = Self { store, session, names, moved, base, changes, link, setup, last_use: None, unsent: false, mac };
+        s.note_ours();
+        s
     }
 
     /// Until it is told to stop, or nothing can reach it any more.
@@ -251,6 +273,7 @@ impl Server {
     fn line(&mut self, v: &Value, tx: &Sender<Event>) {
         if let Some(on) = v["changes"].as_bool() {
             self.changes = on;
+            self.note_ours();
         }
         let Some(ticket) = v["open"].as_str() else { return };
         if millryte::safe_mode() {
@@ -304,10 +327,29 @@ impl Server {
         let Some((_, origin)) = self.names.iter().find(|(h, _)| h == host) else {
             return plain("403 Forbidden", "open this at its own address, or at the name given to serve --hostname");
         };
+        // Who asks. Without a word it is someone at this Mac. A word that cannot be read is never taken for none.
+        let told = match told(head) {
+            Ok(told) => told,
+            Err(e) => {
+                return plain("400 Bad Request", &format!("it is not clear which Mac asks: {e}. Nothing was done"))
+            }
+        };
+        let ours = match self.ours() {
+            Ok(ours) => ours,
+            Err(_) if asked == "GET /health" => return self.health(),
+            Err(e) => return plain("503 Service Unavailable", &e.to_string()),
+        };
+        let from = told.or_else(|| ours.clone().map(From::here));
+        self.note(from.as_ref());
+        let refused = from.as_ref().filter(|f| !f.may_sign_off()).map(|f| no_right(f, ours.as_ref()));
         match asked {
             "GET /" => Answer { kind: "text/html; charset=utf-8", ..plain("200 OK", include_str!("page.html")) },
             "GET /rules" => out(wall(&self.store).map(|mut v| {
-                v["unlocked"] = json!(self.unlocked(header(head, "x-rulebook-unlock").unwrap_or("")));
+                let token = header(head, "x-rulebook-unlock").unwrap_or("");
+                v["unlocked"] = json!(refused.is_none() && self.unlocked(token));
+                if let Some(why) = refused {
+                    v["may_not_decide"] = json!(why);
+                }
                 v
             })),
             "GET /health" => self.health(),
@@ -319,8 +361,14 @@ impl Server {
                 if !kind.eq_ignore_ascii_case("application/json") {
                     return plain("415 Unsupported Media Type", "send JSON");
                 }
+                let path = &l[5..];
+                // All that decides, and all that leads to it. Saying that the page is in use is the one exception, so
+                // that something added later is closed until it is let through here.
+                if let Some(why) = refused.filter(|_| path != "/use") {
+                    return plain("403 Forbidden", &why);
+                }
                 match serde_json::from_str(body) {
-                    Ok(data) => self.post(&l[5..], &data),
+                    Ok(data) => self.post(path, &data, from.as_ref()),
                     Err(_) => plain("400 Bad Request", "that is not JSON"),
                 }
             }
@@ -328,12 +376,32 @@ impl Server {
         }
     }
 
+    /// Which Macs there are, for the names in the record. Not while an update may put the store back. If it does not
+    /// work, reading goes on, and a decision that needs it is refused by the store.
+    fn note(&self, from: Option<&From>) {
+        if let Some(f) = from.filter(|_| self.changes) {
+            if let Err(e) = self.store.meet(&f.mac, f.here) {
+                eprintln!("rulebook: the name of {} was not kept: {e}", f.mac.name);
+            }
+        }
+    }
+
+    fn note_ours(&self) {
+        // On a joined Mac each request says why it is refused.
+        self.note(self.ours().ok().flatten().map(From::here).as_ref());
+    }
+
+    /// This Mac, if it has the records for others. An error if it is joined to one that has.
+    fn ours(&self) -> Result<Option<Mac>, millryte::Stop> {
+        Ok(self.mac.clone().or(millryte::has_the_records()?))
+    }
+
     /// For the page that asks with its own token, and no other. Asking is not use, so it still locks when idle.
     fn unlocked(&self, token: &str) -> bool {
         self.session.as_ref().is_some_and(|s| s.token == token && now() - s.used <= IDLE)
     }
 
-    fn post(&mut self, path: &str, data: &Value) -> Answer {
+    fn post(&mut self, path: &str, data: &Value, from: Option<&From>) -> Answer {
         if self.session.as_ref().is_some_and(|s| now() - s.used > IDLE) {
             self.session = None;
         }
@@ -394,7 +462,7 @@ impl Server {
                     scope: t("scope"),
                 };
                 let n = |k: &str| data[k].as_i64().unwrap_or(0);
-                out(self.store.decide(&s.owner, n("id"), &t("action"), &text, &t("why"), n("seen")))
+                out(self.store.decide(&s.owner, from, n("id"), &t("action"), &text, &t("why"), n("seen")))
             }
             _ => plain("404 Not Found", "not here"),
         }
@@ -405,10 +473,15 @@ impl Server {
         let mut v = json!({ "agreement": 1, "tool": "rulebook", "version": env!("CARGO_PKG_VERSION"), "status": "ok",
             "pid": std::process::id(), "safe_mode": millryte::safe_mode(), "changes": self.changes,
             "last_use": self.last_use, "unsent": self.unsent });
-        match self.store.health().and_then(|s| Ok((s, owner::set_at(&self.store.db)?))) {
+        let here = millryte::has_the_records().map_err(crate::Error::from);
+        match here.and_then(|_| self.store.health()).and_then(|s| Ok((s, owner::set_at(&self.store.db)?))) {
             Ok((store, set_at)) => {
                 v["store"] = store;
                 v["passphrase_set_at"] = json!(set_at);
+                // The records are not moved to another Mac before this is known, or old rows would show that one.
+                if let Ok(Some(_)) = self.ours() {
+                    v["old_rows_mac"] = json!(self.store.first_mac().unwrap_or_default());
+                }
                 out(Ok(v))
             }
             Err(e) => {
@@ -449,14 +522,14 @@ mod tests {
             hostname: hostname.map(str::to_string),
             port: 4778,
         };
-        let mut s = Server::new(Store::at(&d.path().join("r.db")).unwrap(), way(None), true);
+        let mut s = Server::new(Store::at(&d.path().join("r.db")).unwrap(), way(None), true, None);
         let token = |link: String| link.strip_prefix("http://rulebook.localhost:4778/#setup=").unwrap().to_string();
         let trade = |s: &mut Server, t: &str| {
-            let a = s.post("/setup", &json!({ "token": t }));
+            let a = s.post("/setup", &json!({ "token": t }), None);
             (a.code == "200 OK").then(|| serde_json::from_str::<Value>(&a.body).unwrap()["token"].clone())
         };
         let choose = |s: &mut Server, right: &Value| {
-            s.post("/choose", &json!({ "token": right, "passphrase": "correct horse battery" })).code
+            s.post("/choose", &json!({ "token": right, "passphrase": "correct horse battery" }), None).code
         };
 
         let old = token(s.link_for_the_app().unwrap());
@@ -480,17 +553,17 @@ mod tests {
         let session = json!({ "token": s.session.as_ref().unwrap().token });
         for _ in 0..2 {
             time_passes(IDLE - SEC);
-            assert_eq!(s.post("/decide", &session).code, "400 Bad Request", "let through: there is no such rule");
+            assert_eq!(s.post("/decide", &session, None).code, "400 Bad Request", "let through: there is no such rule");
         }
         time_passes(IDLE + SEC);
-        assert_eq!(s.post("/decide", &session).code, "401 Unauthorized", "left too long");
+        assert_eq!(s.post("/decide", &session, None).code, "401 Unauthorized", "left too long");
         assert!(trade(&mut s, &spare).is_none(), "a passphrase ends every other link");
         assert_eq!(choose(&mut s, &right), "403 Forbidden");
         assert_eq!(s.link_for_the_app().unwrap(), "http://rulebook.localhost:4778/");
         assert!(s.link.is_none(), "and no token is made");
 
         let named = Store::at(&d.path().join("other.db")).unwrap();
-        let mut s = Server::new(named, way(Some("app.rulebook.local")), true);
+        let mut s = Server::new(named, way(Some("app.rulebook.local")), true, None);
         assert!(s.link_for_the_app().unwrap().starts_with("https://app.rulebook.local/#setup="));
     }
 
@@ -498,16 +571,16 @@ mod tests {
     fn a_page_learns_that_it_is_locked_and_asking_does_not_keep_it_unlocked() {
         let d = tempfile::tempdir().unwrap();
         let mut s =
-            Server::new(Store::at(&d.path().join("r.db")).unwrap(), Way::Hand { port: 1, hostname: None }, true);
+            Server::new(Store::at(&d.path().join("r.db")).unwrap(), Way::Hand { port: 1, hostname: None }, true, None);
         let ask = |s: &mut Server, more: &str| {
             let a = s.answer(&format!("GET /rules HTTP/1.1\r\nHost: 127.0.0.1:1{more}\r\n\r\n"));
             serde_json::from_str::<Value>(&a.body).unwrap()["unlocked"].clone()
         };
         assert_eq!(ask(&mut s, "\r\nX-Rulebook-Unlock: "), false, "nobody has unlocked");
         let link = s.link(LINK).unwrap();
-        let right = s.post("/setup", &json!({ "token": link.split_once("#setup=").unwrap().1 })).body;
+        let right = s.post("/setup", &json!({ "token": link.split_once("#setup=").unwrap().1 }), None).body;
         let right = serde_json::from_str::<Value>(&right).unwrap()["token"].clone();
-        s.post("/choose", &json!({ "token": right, "passphrase": "correct horse battery" }));
+        s.post("/choose", &json!({ "token": right, "passphrase": "correct horse battery" }), None);
         let mine = format!("\r\nX-Rulebook-Unlock: {}", s.session.as_ref().unwrap().token);
         for _ in 0..2 {
             assert_eq!(ask(&mut s, &mine), true);
@@ -523,7 +596,7 @@ mod tests {
     fn a_link_that_did_not_reach_the_app_stops_working() {
         let d = tempfile::tempdir().unwrap();
         let way = Way::Hand { port: 1, hostname: None };
-        let mut s = Server::new(Store::at(&d.path().join("r.db")).unwrap(), way, true);
+        let mut s = Server::new(Store::at(&d.path().join("r.db")).unwrap(), way, true, None);
         let (old, new) = (s.link(LINK).unwrap(), s.link(LINK).unwrap());
         let (tx, rx) = channel();
         for (link, left) in [(old, true), (new, false)] {
@@ -561,7 +634,7 @@ mod tests {
         });
         let d = tempfile::tempdir().unwrap();
         let way = Way::Hand { port: at.port(), hostname: None };
-        let mut s = Server::new(Store::at(&d.path().join("r.db")).unwrap(), way, true);
+        let mut s = Server::new(Store::at(&d.path().join("r.db")).unwrap(), way, true, None);
         s.run(&rx, &channel().0, &AtomicBool::new(false));
         let ([dead, next], _tx) = visit.join().unwrap();
         assert!(!dead.is_ok_and(|a| a.contains("200 OK")), "closed without an answer");

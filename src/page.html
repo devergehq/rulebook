@@ -33,6 +33,7 @@ fieldset{border:0;padding:0;margin:12px 0}fieldset label{display:inline-flex;gap
 const $ = id => document.getElementById(id)
 // Everything agents wrote goes in as text, never as HTML.
 const E = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e }
+const by = (name, from) => from ? `${name} on ${from.mac}` : name
 const when = s => new Date(s.replace(' ', 'T') + 'Z').toLocaleString()
 const STAGES = ['design', 'build', 'integrate', 'review']
 let data, last = '', missed = 0, state = 'proposed', project = '', token = '', confirmed = '', setup = '', open = null, draft = null, message = null
@@ -133,7 +134,7 @@ function decision(r, action) {
     if (words) Object.assign(body, { statement: s.value, prevents: p.value, scope: scope.value, stages: boxes.filter(c => c.checked).map(c => c.value) })
     const go = f.querySelector('[type=submit]'); go.disabled = true
     let v
-    try { v = await post('/decide', body) } catch (e) { go.disabled = false; err.textContent = e.message; if (!token) { draft = body; draw() } return }
+    try { v = await post('/decide', body) } catch (e) { go.disabled = false; err.textContent = e.message; if (!token && !data.may_not_decide) { draft = body; draw() } return }
     // The decision is recorded. Close its form and show the new list, even if reading it fails once.
     open = null; message = [v.message, 'good']
     try { await load() } catch { last = '' }
@@ -160,12 +161,14 @@ function card(r) {
   a.append(E('p', 'Prevents: ' + r.prevents))
   if (r.state != 'proposed' || r.applied.length + r.hindered.length) a.append(E('p', `Applied ${r.applied.length} times, got in the way ${r.hindered.length} times.`, 'meta'))
   if (r.why) a.append(E('h3', 'Why it was proposed'), E('p', r.why))
-  if (r.floor_post) a.append(E('p', `From Floor post #${r.floor_post}, by ${r.proposed_by}`, 'meta'))
+  if (r.floor_post) a.append(E('p', `From Floor post #${r.floor_post}, by ${by(r.proposed_by, r.proposed_from)}`, 'meta'))
   const text = x => x.what ? [place(x.where), ' ' + x.what] : [place(x.where)]
-  a.append(...items('Evidence', r.evidence, text, r.evidence.length > 5), ...items('Arguments', r.arguments, x => [E('b', x.by), ' ' + x.text]))
+  a.append(...items('Evidence', r.evidence, text, r.evidence.length > 5), ...items('Arguments', r.arguments, x => [E('b', by(x.by, x.from)), ' ' + x.text]))
   a.append(...items('Got in the way', r.hindered, x => [E('b', x.on), ' ' + x.note]), ...items('Applied', r.applied, x => [E('b', x.on), ' ' + x.note], true))
-  a.append(...items('History', r.history, h => [`${KIND[h.kind]} by ${h.by}, ${when(h.at)}` + (h.unsigned ? '. NOT SIGNED BY YOU, IGNORED' : '') + (h.data.why && h.kind != 'proposed' ? `: ${h.data.why}` : '') + (h.data.statement ? ` “${h.data.statement}”` : '')], true))
-  if (open && open.id == r.id) a.append(decision(r, open.action))
+  a.append(...items('History', r.history, h => [`${KIND[h.kind]} by ${by(h.by, h.from)}, ${when(h.at)}` + (h.unsigned ? '. NOT SIGNED BY YOU, IGNORED' : '') + (h.data.why && h.kind != 'proposed' ? `: ${h.data.why}` : '') + (h.data.statement ? ` “${h.data.statement}”` : '')], true))
+  // The server refuses it anyway. Here it says why, in place of buttons that would not work.
+  if (data.may_not_decide) a.append(E('p', data.may_not_decide, 'meta'))
+  else if (open && open.id == r.id) a.append(decision(r, open.action))
   else {
     const row = E('div', null, 'act')
     const does = { proposed: [['activate', 'Make active'], ['decline', 'Decline']], active: [['edit', 'Edit'], ['retire', 'Retire']], retired: [['activate', 'Make active again']] }[r.state]

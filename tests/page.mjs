@@ -10,7 +10,8 @@ import { join } from 'node:path'
 
 const bin = process.argv[2] || 'target/debug/rulebook'
 const dir = mkdtempSync(join(tmpdir(), 'rulebook-page-'))
-const env = { ...process.env, RULEBOOK_DB: join(dir, 'rules.db') }
+// A home folder of its own, so that nothing depends on the Mac this runs on.
+const env = { ...process.env, HOME: dir, RULEBOOK_DB: join(dir, 'rules.db') }
 const kids = [], results = []
 const line = (stream, re) => new Promise(done => { let s = ''; stream.on('data', d => { s += d; const m = s.match(re); if (m) done(m[1]) }) })
 const finish = code => { kids.forEach(k => k.kill()); setTimeout(() => { try { rmSync(dir, { recursive: true, force: true }) } catch {} process.exit(code) }, 500) }
@@ -163,6 +164,21 @@ await submit()
 check('and is saved afterwards', await until(`/R3 activated/.test(${said})`) && await rules() == 'active,active,active')
 check('then nothing is unsent', await until(`fetch('/health').then(r => r.json()).then(h => !h.unsent)`))
 check('nothing is left in browser storage here either', (await js(`sessionStorage.length + localStorage.length`)) === 0)
+// The same page as another Mac gets it from Millryte, which this plays with the header.
+const laptop = sign_off => ({ format: 1, mac: '3b6a', mac_name: 'Laptop', here: false, project: null, workspace: null, session: null, agent: null, sign_off, call: null, lost: [] })
+const from = o => send('Network.setExtraHTTPHeaders', { headers: { 'Millryte-Caller': JSON.stringify(o) } })
+const does = `document.querySelectorAll('article button').length`
+await send('Network.enable'); await from(laptop(true)); await go(own + '/')
+await js(`document.querySelectorAll('nav button')[1].click()`)
+check('a Mac with the right has the buttons', await js(does) == 6 && !/may not decide/.test(await js(said)))
+await js(`document.querySelector('[aria-label="Retire: R1"]').click()`)
+await js(`document.querySelector('input[type=password]').value = 'correct horse battery'`); await submit()
+await until(`!${asked} && !!document.querySelector('form textarea')`)
+await js(`document.querySelector('form textarea').value = 'Typed on the laptop'`)
+await from(laptop(false)); await submit()
+check('the right is switched off under an open form: refused, it says why, and the text stays', await until(`/Laptop may not decide/.test(document.querySelector('[role=alert]').textContent)`) && await js(own_words) == 'Typed on the laptop' && await rules() == 'active,active,active')
+await go(own + '/'); await js(`document.querySelectorAll('nav button')[1].click()`)
+check('and then each rule says why, in place of its buttons', await js(does) == 0 && (await js(said)).split('Laptop may not decide about rules').length == 4)
 tool.stdin.end()
 check('it ends with the app', await new Promise(r => tool.on('exit', c => r(c === 0))))
 finish(results.every(Boolean) ? 0 : 1)

@@ -13,6 +13,12 @@ fn stages(r: &Value) -> String {
     rows(r, "stages").filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
 }
 
+/// Who wrote it, and on which Mac if that is known.
+fn by(v: &Value) -> String {
+    let on = v["from"]["mac"].as_str().map(|m| format!(" on {m}")).unwrap_or_default();
+    format!("{}{on}", t(v, "by"))
+}
+
 /// How the caller reaches the rulebook. An answer names only what the caller can use.
 #[derive(Clone, Copy, PartialEq)]
 pub enum By {
@@ -115,14 +121,14 @@ fn full(r: &Value, out: &mut Vec<String>) {
             "evidence" => {
                 format!("- {}{}{}", t(e, "where"), if t(e, "what").is_empty() { "" } else { ": " }, t(e, "what"))
             }
-            "arguments" => format!("- {}: {}", t(e, "by"), t(e, "text")),
-            _ => format!("- {}: {} ({})", t(e, "on"), t(e, "note"), t(e, "by")),
+            "arguments" => format!("- {}: {}", by(e), t(e, "text")),
+            _ => format!("- {}: {} ({})", t(e, "on"), t(e, "note"), by(e)),
         }));
     }
     out.push("\nHISTORY".into());
     out.extend(rows(r, "history").map(|h| {
         let bad = if h["unsigned"] == true { "  NOT SIGNED BY THE USER, IGNORED" } else { "" };
         let why = h["data"]["why"].as_str().filter(|w| !w.is_empty()).map(|w| format!(": {w}")).unwrap_or_default();
-        format!("{} UTC  {} by {}{why}{bad}", t(h, "at"), t(h, "kind"), t(h, "by"))
+        format!("{} UTC  {} by {}{why}{bad}", t(h, "at"), t(h, "kind"), by(h))
     }));
 }

@@ -59,11 +59,39 @@ What it does not stop, because agents run as you on the same machine:
 If you forget the passphrase it cannot be recovered. Close the page and stop the server, run `sqlite3 ~/.rulebook/rulebook.db "DELETE FROM owner"`, choose a
 new one with the link, and activate your rules again.
 
+## For agents on several Macs
+
+Millryte can let other Macs use the rulebook of this one. Then a proposal, an argument and a use show the Mac beside the
+session: `bakery/9f2c1a7b on Laptop`. This follows Millryte's agreement between two Macs, version 1.
+
+- **Who calls** is one JSON object from Millryte, in `MILLRYTE_CALLER` for a command and an agent tool, and in the header
+  `Millryte-Caller` for the page. With it, the rulebook's own folder and environment say nothing. One that cannot be read
+  is refused (78, `isError`, or 400) and never taken for a call from here.
+- **Deciding** still takes the page and the passphrase. A Mac without the right to sign off is refused with 403 for all that
+  leads to a decision, and its page says so in place of the buttons. No command and no agent tool decides.
+- **On a joined Mac** nothing opens a store: a command ends with 78, also when `~/.millryte/mac.json` cannot be read. An MCP
+  server or a page that already runs there refuses as well.
+- **Rows from before** belong to the first Mac that had the records. `/health` shows its id as `old_rows_mac`.
+
+A program on the Mac with the records can hand over an object of its own, so the name of a Mac prevents mix-ups and is no
+proof. It gives nobody the right to decide.
+
+On a Mac that was never joined with another, there is no such file and no object, and nothing of this happens.
+
+### Store 2, and the way back
+
+Version 2 adds two empty tables, `macs` and `callers`. It changes no row that was there, and nothing that is signed. A rulebook
+up to 0.2.6 refuses this store and changes nothing. To go back to one, end every rulebook and give the store back:
+
+    sqlite3 ~/.rulebook/rulebook.db "BEGIN; DROP TABLE callers; DROP TABLE macs; PRAGMA user_version=1; COMMIT;"
+
+Every rule, decision, proposal, argument and use stays, the ones made since as well. Only which Mac they came from is lost.
+
 ## Run by the Millryte app
 
 `rulebook serve --from-app` is for the app only. It follows version 1 of Millryte's tool agreement: the app hands over the
 open port and says the rest on standard input, and the rulebook ends when that input does. It exits with 0 when it was
-told to stop, 64 when the start line or a listener is wrong, and 78 when the store is refused.
+told to stop, 64 when the start line or a listener is wrong, and 78 when the store is refused or this Mac has none.
 
 `GET /health` answers with or without the app. Its counts are `rules`, `events`, and `active`: the rules in force whose
 signatures check out. `passphrase_set_at` is when the passphrase was set, or `null`.
@@ -77,7 +105,7 @@ A store written by a newer version is refused, with nothing changed.
 
     cargo test
     cargo test -- --ignored link                                # needs a Developer ID identity; temporary launchd jobs
-    RULEBOOK_OLD=<path to 0.1.3> cargo test -- --ignored back   # going back to the version before
+    RULEBOOK_OLD=<path to 0.2.6> cargo test -- --ignored back   # beside the version before, and going back to it
     node tests/page.mjs                                         # needs Chrome and Node 22 or later
 
 ## Contributing

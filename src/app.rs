@@ -1,7 +1,8 @@
 //! Run by the Millryte app: `rulebook serve --from-app`. The app opens the port on both loopback addresses and
 //! hands it over, and says the rest in one line of JSON on standard input. When that input ends, so does this.
 //! The rules are in Millryte's tool agreement, version 1.
-use crate::millryte::{close_on_exec, is_copy_name, safe_mode, OWN};
+use crate::caller::{self, Caller, Mac};
+use crate::millryte::{close_on_exec, is_copy_name, safe_mode, Stop, OWN};
 use crate::serve::{self, Event, Server, Way};
 use crate::store::{Refused, Store};
 use serde_json::Value;
@@ -28,6 +29,8 @@ struct Start {
     changes: bool,
     /// The new version on a copy, before an update. It stays without changes whatever it is told.
     trial: bool,
+    /// This Mac, if it has the records for others. A request that names no Mac was made here.
+    mac: Option<Mac>,
 }
 
 pub fn run() -> Ends {
@@ -48,7 +51,10 @@ pub fn run() -> Ends {
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
         set
     };
-    let store = Store::open().map_err(|e| (if e.is::<Refused>() { 78 } else { 1 }, e.to_string()))?;
+    let refused = |e: &crate::Error| e.is::<Refused>() || e.is::<Stop>();
+    // The app removes the variable, and each request says who made it. One that is there all the same must be readable.
+    let store = Caller::of_this_command().map_err(crate::Error::from).and_then(|_| Store::open(Caller::default()));
+    let store = store.map_err(|e| (if refused(&e) { 78 } else { 1 }, e.to_string()))?;
     let (tx, rx) = channel();
     let stopping = Arc::new(AtomicBool::new(false));
     for l in [v4, v6] {
@@ -73,7 +79,7 @@ pub fn run() -> Ends {
         stop(&t, &s)
     });
     let way = Way::App { address: start.address, hostname: start.hostname, port: start.port };
-    let mut server = Server::new(store, way, start.changes);
+    let mut server = Server::new(store, way, start.changes, start.mac);
     server.run(&rx, &tx, &stopping);
     Ok(())
 }
@@ -134,7 +140,11 @@ fn start_line(l: &str, safe: bool) -> Result<Start, String> {
         Value::String(n) => Some(serve::hostname(n).map_err(|e| format!("`hostname`: {e}"))?),
         _ => return Err("`hostname` must be a name or null".into()),
     };
-    Ok(Start { ports, port, address, hostname, changes, trial })
+    let mac = match &v["mac"] {
+        Value::Null => None,
+        m => Some(caller::mac(m).map_err(|e| format!("`mac`: {e}"))?),
+    };
+    Ok(Start { ports, port, address, hostname, changes, trial, mac })
 }
 
 /// Take a listener that was handed over, or say why it is not the one that was meant.
@@ -168,6 +178,12 @@ mod tests {
         assert_eq!((s.ports, s.port, s.hostname, s.changes), ([3, 4], 4778, None, true));
         let named = good.replace("null", "\"app.rulebook.local\"").replace("}", ",\"new\":1}");
         assert_eq!(start_line(&named, false).unwrap().hostname.as_deref(), Some("app.rulebook.local"));
+        let of_a_mac = |mac: &str| start_line(&good.replace("}", &format!(",\"mac\":{mac}}}")), false);
+        assert_eq!(s.mac, None);
+        assert_eq!(of_a_mac(r#"{"id":"c01d","name":"Tower"}"#).unwrap().mac.unwrap().name, "Tower");
+        for bad in [r#"{"name":"Tower"}"#, "7", r#""c01d""#] {
+            assert!(of_a_mac(bad).is_err(), "{bad}");
+        }
         for (from, to) in [
             ("{", ""),
             (":1,", ":2,"),
