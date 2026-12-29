@@ -175,7 +175,7 @@ fn told(head: &str) -> Result<Option<From>, String> {
 
 fn no_right(f: &From, tower: Option<&Mac>) -> String {
     let tower = tower.map_or("the Mac with the rulebook", |m| &m.name);
-    format!("{} may not decide about rules. The right to sign off is switched on in Millryte on {tower}.", f.mac.name)
+    format!("{} may not decide about rules. You can allow that in Millryte on {tower}.", f.mac.name)
 }
 
 struct Answer {

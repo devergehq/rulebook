@@ -36,13 +36,16 @@ const E = (tag, text, cls) => { const e = document.createElement(tag); if (text 
 const by = (name, from) => from ? `${name} on ${from.mac}` : name
 const when = s => new Date(s.replace(' ', 'T') + 'Z').toLocaleString()
 const STAGES = ['design', 'build', 'integrate', 'review']
-let data, last = '', missed = 0, state = 'proposed', project = '', token = '', confirmed = '', setup = '', open = null, draft = null, message = null
+let data, last = '', missed = 0, away = '', state = 'proposed', project = '', token = '', confirmed = '', setup = '', open = null, draft = null, message = null
 
+// On a joined Mac, Millryte answers in place of the rulebook when it cannot pass a request on, and marks that with a
+// header. Its sentence says itself what became of a change, so it is shown as it is and nothing is added to it.
+async function refusal(r) { return Object.assign(Error(await r.text()), { status: r.status, millryte: r.headers.get('Millryte-Says') }) }
 // The tokens stay in these variables only. Browser storage is a file on disk that any program could read.
 async function post(url, body) {
   const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
   if (r.status == 401) token = ''
-  if (!r.ok) throw Error(await r.text())
+  if (!r.ok) throw await refusal(r)
   return r.status == 204 ? null : r.json()
 }
 function say(text, cls) { message = text ? [text, cls] : null; note() }
@@ -73,7 +76,12 @@ async function arrive() {
   const [, link] = location.hash.match(/^#setup=(.+)/) || []
   if (!link) return
   history.replaceState(null, '', location.pathname + location.search)
-  try { setup = (await post('/setup', { token: link })).token; if (data) draw() } catch (e) { if (!data || !data.passphrase_chosen) say('The set-up link did not work: ' + e.message, 'bad') }
+  try { setup = (await post('/setup', { token: link })).token; if (data) draw() } catch (e) {
+    // That it did not work is said only where Millryte knows it.
+    const known = ['unreachable', 'not_done'].includes(e.millryte)
+    const why = known ? 'The set-up link did not work. Open the rulebook from the Millryte menu again.' : e.millryte ? e.message : 'The set-up link did not work: ' + e.message
+    if (!data || !data.passphrase_chosen) say(why, 'bad')
+  }
 }
 function noLink(cancel) {
   const d = E('div', null, 'warn'), row = E('div', null, 'act'), no = E('button', 'Close')
@@ -91,7 +99,9 @@ function askPassphrase(then, cancel) {
   f.append(E('p', first
     ? 'Your decisions are signed with it, so an agent cannot make a rule active for you. Use at least 10 characters and keep it in your password manager. It cannot be recovered.'
     : `Chosen ${when(data.passphrase_chosen)}. If you did not choose one, an agent did: stop here and see the README.`))
-  if (draft) f.append(E('p', 'The rulebook locked, so nothing was saved. What you typed is kept, and comes back when you unlock.', 'bad'))
+  if (draft) f.append(E('p', { done: 'The rulebook locked. Your first try was recorded. Unlock it and look.',
+    unclear: 'The rulebook locked. It is not known whether your first try was recorded. Unlock it and look.' }[draft.before]
+    || 'The rulebook locked, so nothing was saved. What you typed is kept, and comes back when you unlock.', 'bad'))
   const box = name => { const [l, i] = field(name, ''); i.type = 'password'; i.autocomplete = first ? 'new-password' : 'current-password'; f.append(l); return i }
   const a = box('Passphrase'), b = first ? box('The same again') : null
   const err = E('p', '', 'bad'); err.setAttribute('role', 'alert'); f.append(err)
@@ -109,6 +119,11 @@ function askPassphrase(then, cancel) {
   return f
 }
 
+// Whether a decision can have been recorded all the same: no whole answer, or one from something in between that does not
+// say that nothing was done.
+const unclear = e => e.millryte ? !['unreachable', 'not_done', 'no_right'].includes(e.millryte) : !e.status || e.status == 502 || e.status == 504
+// Millryte's own words for the two, for when a later refusal would hide them.
+const BEFORE = { done: 'This was done. Load the page again.', unclear: 'It is not known whether this was done. Load the page again and look.' }
 const LABEL = { activate: 'Make it active', edit: 'Save the change', retire: 'Retire it', decline: 'Decline it' }
 function decision(r, action) {
   if (!token) return askPassphrase(draw, close)
@@ -127,14 +142,24 @@ function decision(r, action) {
   const [wl, why] = field(words ? 'Why (optional)' : 'Why? Agents see this, so it is not proposed again', draft ? draft.why : '', true, ''); f.append(wl)
   const err = E('p', '', 'bad'); err.setAttribute('role', 'alert'); f.append(err)
   buttons(f, LABEL[action], close)
-  const seen = draft ? draft.seen : r.last_event; draft = null
+  const seen = draft ? draft.seen : r.last_event
+  // What became of the last press that got no normal answer: `done`, `unclear`, or there was none.
+  let before = draft ? draft.before : ''; draft = null
   f.onsubmit = async ev => {
     ev.preventDefault()
     const body = { token, id: r.id, seen, action: action == 'decline' ? 'retire' : action, why: why.value }
     if (words) Object.assign(body, { statement: s.value, prevents: p.value, scope: scope.value, stages: boxes.filter(c => c.checked).map(c => c.value) })
     const go = f.querySelector('[type=submit]'); go.disabled = true
     let v
-    try { v = await post('/decide', body) } catch (e) { go.disabled = false; err.textContent = e.message; if (!token && !data.may_not_decide) { draft = body; draw() } return }
+    // Only a 401 of the rulebook says that nothing was saved, and only of this press, not of one before it.
+    try { v = await post('/decide', body) } catch (e) {
+      if (unclear(e)) before = e.millryte == 'done' ? 'done' : 'unclear'
+      // A refusal speaks of this press only. A 400 of the rulebook may stay: it has looked whether the rule changed since.
+      const hides = before && !unclear(e) && (e.millryte || e.status != 400)
+      go.disabled = false; err.textContent = hides ? BEFORE[before] : e.message
+      if (e.status == 401 && !data.may_not_decide) { draft = { ...body, before }; draw() }
+      return
+    }
     // The decision is recorded. Close its form and show the new list, even if reading it fails once.
     open = null; message = [v.message, 'good']
     try { await load() } catch { last = '' }
@@ -181,7 +206,7 @@ const n = s => data.rules.filter(r => r.state == s).length
 // Only what the server has just said: a click while it is away must not bring an old "Unlocked" back. One missed
 // answer is not worth a word, because a restart is that short.
 function sum() {
-  $('sum').textContent = missed > 1 || !data ? 'Not connected. The rulebook is not running, or is being updated.' : `${n('active')} active, ${n('proposed')} waiting for you, ${n('retired')} retired${token ? '. Unlocked' : data.passphrase_chosen ? '. Locked' : ''}`
+  $('sum').textContent = missed > 1 || !data ? away || 'Not connected. The rulebook is not running, or is being updated.' : `${n('active')} active, ${n('proposed')} waiting for you, ${n('retired')} retired${token ? '. Unlocked' : data.passphrase_chosen ? '. Locked' : ''}`
 }
 function draw() {
   // Whoever came by the link sets the passphrase first, also when there is no rule to decide yet.
@@ -226,7 +251,7 @@ addEventListener('pagehide', () => { if (told.unsent) navigator.sendBeacon('/use
 async function load() {
   const mine = token
   const r = await fetch('/rules', mine ? { headers: { 'X-Rulebook-Unlock': mine } } : {})
-  if (!r.ok) throw Error(r.status)
+  if (!r.ok) throw await refusal(r)
   const t = await r.text()
   missed = 0
   // The server has locked: it was restarted, idle for too long, or unlocked from another page. An open form
@@ -241,7 +266,7 @@ async function load() {
   if (t != last) { data = JSON.parse(t); last = t; return true }
 }
 // An open form is never redrawn under the person typing in it.
-async function tick() { try { if (await load() && !open) draw(); else sum(); settle() } catch { missed++; sum() } }
+async function tick() { try { if (await load() && !open) draw(); else sum(); settle() } catch (e) { missed++; away = e.millryte ? e.message : ''; sum() } }
 addEventListener('hashchange', arrive)
 arrive().then(tick); setInterval(tick, 4000)
 </script>
