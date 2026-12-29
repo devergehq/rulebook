@@ -111,9 +111,13 @@ const COMMANDS: [&[&str]; 12] = [
 
 /// All rows of the tables that store 1 has.
 fn rows(db: &Path) -> Vec<String> {
+    rows_of(db, &["rules", "events", "names", "owner"])
+}
+
+fn rows_of(db: &Path, tables: &[&str]) -> Vec<String> {
     let c = rusqlite::Connection::open(db).unwrap();
     let mut all = Vec::new();
-    for t in ["rules", "events", "names", "owner"] {
+    for t in tables {
         let mut q = c.prepare(&format!("SELECT * FROM {t}")).unwrap();
         let n = q.column_count();
         let cell = |v: rusqlite::types::ValueRef| match v.as_str() {
@@ -458,7 +462,9 @@ fn only_a_mac_with_the_right_decides() {
         let had = rows(&b.db());
         for o in &without {
             let (code, said) = asked(&p, "POST", path, &header(o), body);
-            assert!(code == 403 && said.contains("in Millryte on Tower"), "{path} {o}: {code} {said}");
+            let who = o["mac_name"].as_str().unwrap();
+            let why = format!("{who} may not decide about rules. You can allow that in Millryte on Tower.");
+            assert_eq!((code, said), (403, why), "{path} {o}");
         }
         assert_eq!(rows(&b.db()), had, "{path}");
     };
@@ -539,6 +545,126 @@ fn no_command_and_no_agent_tool_decides_whatever_the_object_says() {
     assert!(refused && said.contains("Only the user"), "{said}");
     let (code, said) = run(&b, Some(&right), &["serve", "--port", "0"]);
     assert!(code == 1 && said.contains("not opened for another Mac"), "{said}");
+}
+
+// ---- what a page can change
+
+const SERVE: &str = include_str!("../src/serve.rs");
+
+/// What stands before each `=>` of one `match` in `serve.rs`. It stops at what it cannot read, so that no route is missed.
+fn arms(function: &str, of: &str) -> Vec<String> {
+    let (_, code) = SERVE.split_once(&format!("\n    fn {function}(")).expect(function);
+    let (_, code) = code.split_once(&format!("\n        match {of} {{\n")).expect(of);
+    let (code, _) = code.split_once("\n        }\n").expect("its end");
+    // rustfmt puts an arm at this depth, and only an arm, a comment or the end of one.
+    let lines = code.lines().filter_map(|l| l.strip_prefix("            "));
+    let begins = lines.filter(|l| !l.starts_with([' ', '}']) && !l.starts_with("//"));
+    begins.map(|l| l.split_once(" => ").unwrap_or_else(|| panic!("cannot read this arm: {l}")).0.to_string()).collect()
+}
+
+/// Every route that is not GET or HEAD, as `POST /path`, sorted.
+fn changes() -> Vec<String> {
+    let text = |p: &str| p.strip_prefix('"').and_then(|p| p.strip_suffix('"')).map(str::to_string);
+    let mut all = Vec::new();
+    for arm in arms("answer", "asked") {
+        match arm.as_str() {
+            "_" => {}
+            // Goes to `post`, the only one that does.
+            r#"l if l.starts_with("POST ")"# => {
+                for arm in arms("post", "path").iter().filter(|a| *a != "_") {
+                    let paths = arm.split_once(" if ").map_or(arm.as_str(), |(p, _)| p);
+                    all.extend(paths.split(" | ").map(|p| match text(p) {
+                        Some(p) if p.starts_with('/') => format!("POST {p}"),
+                        _ => panic!("cannot read this route: {arm}"),
+                    }));
+                }
+            }
+            _ => all.push(text(&arm).unwrap_or_else(|| panic!("cannot read this route: {arm}"))),
+        }
+    }
+    all.retain(|r| !r.starts_with("GET /") && !r.starts_with("HEAD /"));
+    all.sort();
+    all.dedup();
+    all
+}
+
+/// Millryte compares this file with its own list of what it passes on, before a release.
+#[test]
+fn the_list_of_page_changes_is_the_one_in_the_code() {
+    let want = changes().join("\n") + "\n";
+    let has = std::fs::read_to_string("docs/page-changes.txt").unwrap_or_default();
+    assert_eq!(has, want, "docs/page-changes.txt is old. It has to be:\n{want}");
+}
+
+/// Millryte takes 401, 403, 413 and 415 for "nothing was done". There is no 413 here.
+#[test]
+fn a_refusal_never_comes_after_a_write() {
+    let (code, _) = SERVE.split_once("#[cfg(test)]").unwrap();
+    assert_eq!(
+        (code.matches("\"401 ").count(), code.matches("\"413 ").count()),
+        (1, 0),
+        "a new one is tried below, too"
+    );
+
+    let b = Book::new();
+    role(&b, "records");
+    ok(&b, &laptop(), &PROPOSE);
+    let p = b.serve();
+    let may = header(&with(laptop(), json!({ "sign_off": true })));
+    let tables = || {
+        let c = rusqlite::Connection::open(b.db()).unwrap();
+        // Without `macs`: which Mac asks is noted before a request is judged. That is no change that anyone made.
+        let mut q =
+            c.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name<>'macs' ORDER BY name").unwrap();
+        let names: Vec<String> = q.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        rows_of(&b.db(), &names.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let host = format!("127.0.0.1:{}", p.1);
+    let send = |path: &str, header: &str, body: &Value, from: &str, to: &str| {
+        let whole = post(path, &host, &format!("http://{host}"), &body.to_string());
+        assert!(from.is_empty() || whole.contains(from), "{from}");
+        p.raw(&whole.replacen(from, to, 1).replacen("\r\n", &format!("\r\n{header}"), 1))
+    };
+    let mut tried = Vec::new();
+    // The body is one that is let through afterwards, so that only the refusal keeps it from being written.
+    let mut each = |path: &str, body: &Value, token: Option<u16>| {
+        let had = tables();
+        let is = |what: &str, got: (u16, String), want: u16| {
+            assert_eq!(got.0, want, "{path}, {what}: {}", got.1);
+            assert_eq!(tables(), had, "{path}, {what}: something was written");
+        };
+        let origin = format!("Origin: http://{host}");
+        is("another website", send(path, &may, body, &origin, "Origin: http://a.example"), 403);
+        is("no website", send(path, &may, body, &format!("{origin}\r\n"), ""), 403);
+        is("another name", send(path, &may, body, &format!("Host: {host}"), "Host: a.example"), 403);
+        is("not JSON", send(path, &may, body, "application/json", "text/plain"), 415);
+        if path != "/use" {
+            is("without the right", send(path, &header(&laptop()), body, "", ""), 403);
+        }
+        if let Some(want) = token {
+            is(
+                "a token somebody made up",
+                send(path, &may, &with(body.clone(), json!({ "token": "a guess" })), "", ""),
+                want,
+            );
+        }
+        let (code, said) = send(path, &may, body, "", "");
+        assert!(code == 200 || code == 204, "{path}: {code} {said}");
+        assert_eq!(
+            tables() != had,
+            ["/choose", "/decide"].contains(&path),
+            "{path}: whether it writes when let through"
+        );
+        tried.push(format!("POST {path}"));
+        said
+    };
+    each("/use", &json!({ "unsent": false }), None);
+    let right = token(&each("/setup", &json!({ "token": p.link().unwrap() }), Some(403)));
+    each("/choose", &json!({ "token": right, "passphrase": PASS }), Some(403));
+    let t = token(&each("/unlock", &json!({ "passphrase": PASS }), None));
+    each("/decide", &decision(&b, &t, "activate"), Some(401));
+    tried.sort();
+    assert_eq!(tried, changes(), "every route is tried");
 }
 
 // ---- the other program it starts

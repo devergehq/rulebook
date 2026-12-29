@@ -1,9 +1,11 @@
 // The page in a real browser, on throwaway stores: set the passphrase from the link, decide two rules, and then
-// the same page run by the Millryte app, which this plays. Needs macOS, Chrome and Node 22 or later.
+// the same page run by the Millryte app, which this plays. Needs macOS, Chrome and Node 22 or later. Chrome shows no
+// window, has a new profile in the throwaway folder, uses no keychain, and finds no other computer.
 //   node tests/page.mjs [path to the rulebook binary]
 // With RULEBOOK_OLDER=<path to 0.2.3> the step back to an older version runs that one. Without, it is played.
 import { spawn, execFileSync } from 'node:child_process'
 import { createServer } from 'node:net'
+import { createServer as web, request } from 'node:http'
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -15,14 +17,15 @@ const env = { ...process.env, HOME: dir, RULEBOOK_DB: join(dir, 'rules.db') }
 const kids = [], results = []
 const line = (stream, re) => new Promise(done => { let s = ''; stream.on('data', d => { s += d; const m = s.match(re); if (m) done(m[1]) }) })
 const finish = code => { kids.forEach(k => k.kill()); setTimeout(() => { try { rmSync(dir, { recursive: true, force: true }) } catch {} process.exit(code) }, 500) }
-setTimeout(() => { console.log('TIMED OUT'); finish(1) }, 150000)
+setTimeout(() => { console.log('TIMED OUT'); finish(1) }, 240000)
 const check = (name, ok) => { results.push(ok); console.log(ok ? 'ok  ' : 'FAIL', name) }
 
 for (const n of [1, 2]) execFileSync(bin, ['propose', '--statement', `Rule number ${n} says something`, '--prevents', 'a thing', '--stages', 'build', '--scope', 'everywhere', '--evidence', 'o/r#1 | it broke', '--evidence', 'o/r#2 | again'], { env })
 const serve = async (port, program = bin) => { const s = spawn(program, ['serve', '--port', port], { env }); kids.push(s); return [s, await line(s.stdout, /127\.0\.0\.1:(\d+)/)] }
 const stop = s => new Promise(r => { s.on('exit', r); s.kill() })
 let [server, port] = await serve('0')
-const chrome = spawn(process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', ['--headless=new', '--no-first-run', '--use-mock-keychain', '--remote-debugging-port=0', `--user-data-dir=${dir}/chrome`, 'about:blank'])
+const chrome = spawn(process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', ['--headless=new', '--no-first-run', '--no-default-browser-check', '--use-mock-keychain', '--disable-sync', '--disable-component-update', '--disable-background-networking',
+  '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE *.localhost', '--remote-debugging-port=0', `--user-data-dir=${dir}/chrome`, 'about:blank'])
 kids.push(chrome)
 const debug = await line(chrome.stderr, /127\.0\.0\.1:(\d+)/)
 const tab = (await (await fetch(`http://127.0.0.1:${debug}/json`)).json()).find(t => t.type == 'page')
@@ -131,6 +134,109 @@ await stop(server); [server, port] = await serve(port)
 await go()
 check('a refresh locks it', /[.] Locked/.test(await js(`document.querySelector('#sum').textContent`)))
 
+// ---- the same page on a joined Mac. Between it and the rulebook stands what Millryte is there: it passes everything on,
+// or gives an answer of its own, with its header.
+let instead = {}, came = [], lost = null, arrives
+const between = web((q, a) => {
+  if (q.method == 'POST') came.push(q.url)
+  const own = instead[q.url]
+  if (own) return q.resume().on('end', async () => {
+    await own.wait
+    a.writeHead(own.code || 503, { 'Content-Type': 'text/plain; charset=utf-8', ...(own.word && { 'Millryte-Says': own.word }) }).end(own.text + '\n')
+  })
+  const at = `127.0.0.1:${port}`, headers = { ...q.headers, host: at, ...(q.headers.origin && { origin: `http://${at}` }) }
+  q.pipe(request({ host: '127.0.0.1', port, path: q.url, method: q.method, headers }, async r => { if (lost && q.url == '/decide') { await lost; return a.destroy() } a.writeHead(r.statusCode, r.headers); r.pipe(a) }).on('error', () => a.destroy()))
+})
+await new Promise(ok => between.listen(0, '127.0.0.1', ok))
+const joined = `http://127.0.0.1:${between.address().port}/`
+// A name can hold anything, so each has something that must not become HTML.
+const answers = {
+  unreachable: { text: 'Tower <i>cannot</i> be reached.' },
+  not_done: { code: 502, text: 'The link to Tower <i>broke</i> before this arrived. Nothing was done.' },
+  done: { code: 502, text: 'This was <i>done</i>. Load the page again.' },
+  unknown: { code: 502, text: 'It is <i>not</i> known whether this was done. Load the page again and look.' },
+  no_right: { code: 403, text: 'This Mac may <i>not</i> sign off. You can allow that in Millryte on Tower. Nothing was done.' },
+  a_later_word: { code: 502, text: 'Something <i>else</i> happened.' },
+}
+for (const [word, a] of Object.entries(answers)) a.word = word
+const is = (x, text) => `(${x}).trim() == ${JSON.stringify(text)}`
+const twice = `missed = 0; tick().then(tick).then(() => ${top})`
+const alert = `document.querySelector('[role=alert]').textContent`, box = `document.querySelector('form textarea').value`
+const ready = `!document.querySelector('form [type=submit]').disabled`
+
+await go(joined)
+for (const a of Object.values(answers)) {
+  instead = { '/rules': a }
+  check(`${a.word}, for a read: one is not worth a word`, /4 active/.test(await js(`missed = 0; tick().then(() => ${top})`)))
+  check(`${a.word}, for a read: the top is that sentence, as text`, await js(twice).then(t => t.trim() == a.text))
+}
+instead = { '/rules': { text: 'no word' } }
+check('an answer without a word is shown as before', await js(twice) == 'Not connected. The rulebook is not running, or is being updated.')
+instead = { '/rules': answers.unreachable }; await js(twice); instead = {}
+check('and the page goes on asking', await until(`/4 active/.test(${top})`, 120))
+
+await js(`document.querySelectorAll('nav button')[1].click()`); await js(`document.querySelector('[aria-label="Retire: R1"]').click()`)
+for (const a of Object.values(answers)) {
+  instead = { '/unlock': a }
+  await js(`${alert.replace('.textContent', '')}.textContent = ''; document.querySelector('input[type=password]').value = 'a long passphrase'`); await submit()
+  check(`${a.word}, for the passphrase: that sentence, and it stays typed`, await until(is(alert, a.text)) && await js(`document.querySelector('input[type=password]').value`) == 'a long passphrase')
+}
+instead = {}; await submit(); await until(`!${asked} && !!document.querySelector('form textarea')`)
+await js(`${box} = 'my reason'`)
+for (const a of Object.values(answers)) {
+  instead = { '/decide': a }; came = []
+  const was = await js('token')
+  await submit()
+  check(`${a.word}, for a decision: that sentence alone, beside the button`, await until(is(alert, a.text)) && !/nothing was saved/i.test(await js(said)) && await js(`!document.querySelector('[role=alert] i')`))
+  await js(twice)
+  check(`${a.word}: what was typed stays, the button works, and nothing is sent again`, await js(box) == 'my reason' && await js(ready) && came.filter(u => u == '/decide').length == 1)
+  check(`${a.word}: the page stays unlocked`, !!was && await js('token') == was)
+}
+// The rulebook was started again while the decision was under way, so the page is locked when the answer comes.
+instead = { '/decide': { ...answers.unknown, wait: new Promise(ok => arrives = ok) } }
+await js(`${alert.replace('.textContent', '')}.textContent = ''`); await submit(); await js(`token = ''`); arrives()
+check('locked meanwhile: still only that sentence, and not that nothing was saved', await until(is(alert, answers.unknown.text)) && !(await js(asked)) && !/nothing was saved/i.test(await js(said)) && await js(box) == 'my reason')
+instead = {}; await submit()
+check('pressing again asks for the passphrase, and the text comes back', await until(asked) && await unlock() && await js(box) == 'my reason')
+await submit()
+check('and the decision is recorded', await until(`/R1 retired/.test(${said})`))
+// The same with no answer at all, as it can happen on a Mac on its own: the rulebook records it, and the connection breaks.
+const retired = async key => (await (await fetch(`http://127.0.0.1:${port}/rules`)).json()).rules.some(r => r.key == key && r.state == 'retired')
+await js(`document.querySelector('[aria-label="Retire: R2"]').click()`); await until(`!!document.querySelector('form textarea')`)
+await js(`${box} = 'my other reason'`)
+lost = new Promise(ok => arrives = ok)
+await submit(); for (let i = 0; i < 60 && !(await retired('R2')); i++) await sleep(50)
+await js(`token = ''`); arrives()
+check('recorded, but the answer is lost and the page locked: it does not say that nothing was saved', await until(`${ready} || ${asked}`) && await retired('R2') && !/nothing was saved/i.test(await js(said)) && await js(box) == 'my other reason')
+lost = null; await js('tick()')
+check('and the next reading shows it at the top', /2 active, 0 waiting for you, 2 retired/.test(await js(top)))
+
+const noted = `document.querySelector('#note').textContent`
+for (const a of Object.values(answers)) {
+  instead = { '/setup': a }
+  await go(`${joined}#setup=${'0'.repeat(64)}`)
+  const known = ['unreachable', 'not_done'].includes(a.word)
+  const text = known ? 'The set-up link did not work. Open the rulebook from the Millryte menu again.' : a.text
+  check(`${a.word}, for the set-up link: ${known ? 'it did not work, and where to open the page' : 'that sentence alone'}`, await until(is(noted, text)))
+}
+instead = {}
+await go(`${joined}#setup=${'0'.repeat(64)}`)
+check('a link that the rulebook refuses is shown as before', await until(is(noted, 'The set-up link did not work: this link has been used, or is too old')))
+// The answer comes some seconds later, when the page has read the rules already. Nobody has a passphrase there yet.
+const used_port = port, empty = spawn(bin, ['serve', '--port', '0'], { env: { ...env, RULEBOOK_DB: join(dir, 'empty.db') } }); kids.push(empty)
+port = await line(empty.stdout, /127\.0\.0\.1:(\d+)/)
+for (const a of [answers.unreachable, answers.unknown]) {
+  instead = { '/setup': { ...a, wait: new Promise(ok => arrives = ok) } }
+  await send('Page.navigate', { url: 'about:blank' }); await send('Page.navigate', { url: `${joined}#setup=${'0'.repeat(64)}` })
+  await until(`location.href == '${joined}' && document.readyState == 'complete'`); await js('tick()')
+  const before = await js(`!!data && !data.passphrase_chosen && ${noted} == ''`)
+  arrives()
+  const text = a == answers.unreachable ? 'The set-up link did not work. Open the rulebook from the Millryte menu again.' : a.text
+  check(`${a.word}, for the set-up link, late: the sentence still comes, and stays`, before && await until(is(noted, text)) && await js(`tick().then(() => ${is(noted, text)})`))
+}
+port = used_port; instead = {}; await stop(empty)
+await send('Page.navigate', { url: 'about:blank' }); between.closeAllConnections(); between.close()
+
 // ---- run by the app: it holds the port on both addresses, and hands it over as 3 and 4.
 const hold = (host, p) => new Promise((ok, no) => { const s = createServer(); s.on('error', no); s.listen(p, host, () => ok(s)) })
 const v4 = await hold('127.0.0.1', 0), p = v4.address().port, v6 = await hold('::1', p)
@@ -178,7 +284,7 @@ await js(`document.querySelector('form textarea').value = 'Typed on the laptop'`
 await from(laptop(false)); await submit()
 check('the right is switched off under an open form: refused, it says why, and the text stays', await until(`/Laptop may not decide/.test(document.querySelector('[role=alert]').textContent)`) && await js(own_words) == 'Typed on the laptop' && await rules() == 'active,active,active')
 await go(own + '/'); await js(`document.querySelectorAll('nav button')[1].click()`)
-check('and then each rule says why, in place of its buttons', await js(does) == 0 && (await js(said)).split('Laptop may not decide about rules').length == 4)
+check('and then each rule says why, in place of its buttons', await js(does) == 0 && (await js(said)).split('Laptop may not decide about rules. You can allow that in Millryte on the Mac with the rulebook.').length == 4)
 tool.stdin.end()
 check('it ends with the app', await new Promise(r => tool.on('exit', c => r(c === 0))))
 finish(results.every(Boolean) ? 0 : 1)
