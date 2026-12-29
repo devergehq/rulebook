@@ -99,7 +99,9 @@ function askPassphrase(then, cancel) {
   f.append(E('p', first
     ? 'Your decisions are signed with it, so an agent cannot make a rule active for you. Use at least 10 characters and keep it in your password manager. It cannot be recovered.'
     : `Chosen ${when(data.passphrase_chosen)}. If you did not choose one, an agent did: stop here and see the README.`))
-  if (draft) f.append(E('p', 'The rulebook locked, so nothing was saved. What you typed is kept, and comes back when you unlock.', 'bad'))
+  if (draft) f.append(E('p', { done: 'The rulebook locked. Your first try was recorded. Unlock it and look.',
+    unclear: 'The rulebook locked. It is not known whether your first try was recorded. Unlock it and look.' }[draft.before]
+    || 'The rulebook locked, so nothing was saved. What you typed is kept, and comes back when you unlock.', 'bad'))
   const box = name => { const [l, i] = field(name, ''); i.type = 'password'; i.autocomplete = first ? 'new-password' : 'current-password'; f.append(l); return i }
   const a = box('Passphrase'), b = first ? box('The same again') : null
   const err = E('p', '', 'bad'); err.setAttribute('role', 'alert'); f.append(err)
@@ -117,6 +119,11 @@ function askPassphrase(then, cancel) {
   return f
 }
 
+// Whether a decision can have been recorded all the same: no whole answer, or one from something in between that does not
+// say that nothing was done.
+const unclear = e => e.millryte ? !['unreachable', 'not_done', 'no_right'].includes(e.millryte) : !e.status || e.status == 502 || e.status == 504
+// Millryte's own words for the two, for when a later refusal would hide them.
+const BEFORE = { done: 'This was done. Load the page again.', unclear: 'It is not known whether this was done. Load the page again and look.' }
 const LABEL = { activate: 'Make it active', edit: 'Save the change', retire: 'Retire it', decline: 'Decline it' }
 function decision(r, action) {
   if (!token) return askPassphrase(draw, close)
@@ -135,16 +142,24 @@ function decision(r, action) {
   const [wl, why] = field(words ? 'Why (optional)' : 'Why? Agents see this, so it is not proposed again', draft ? draft.why : '', true, ''); f.append(wl)
   const err = E('p', '', 'bad'); err.setAttribute('role', 'alert'); f.append(err)
   buttons(f, LABEL[action], close)
-  const seen = draft ? draft.seen : r.last_event; draft = null
+  const seen = draft ? draft.seen : r.last_event
+  // What became of the last press that got no normal answer: `done`, `unclear`, or there was none.
+  let before = draft ? draft.before : ''; draft = null
   f.onsubmit = async ev => {
     ev.preventDefault()
     const body = { token, id: r.id, seen, action: action == 'decline' ? 'retire' : action, why: why.value }
     if (words) Object.assign(body, { statement: s.value, prevents: p.value, scope: scope.value, stages: boxes.filter(c => c.checked).map(c => c.value) })
     const go = f.querySelector('[type=submit]'); go.disabled = true
     let v
-    // Only a 401 of the rulebook says that nothing was saved. After any other failure this page may be locked as well, and
-    // the decision can still have been recorded.
-    try { v = await post('/decide', body) } catch (e) { go.disabled = false; err.textContent = e.message; if (e.status == 401 && !data.may_not_decide) { draft = body; draw() } return }
+    // Only a 401 of the rulebook says that nothing was saved, and only of this press, not of one before it.
+    try { v = await post('/decide', body) } catch (e) {
+      if (unclear(e)) before = e.millryte == 'done' ? 'done' : 'unclear'
+      // A refusal speaks of this press only. A 400 of the rulebook may stay: it has looked whether the rule changed since.
+      const hides = before && !unclear(e) && (e.millryte || e.status != 400)
+      go.disabled = false; err.textContent = hides ? BEFORE[before] : e.message
+      if (e.status == 401 && !data.may_not_decide) { draft = { ...body, before }; draw() }
+      return
+    }
     // The decision is recorded. Close its form and show the new list, even if reading it fails once.
     open = null; message = [v.message, 'good']
     try { await load() } catch { last = '' }

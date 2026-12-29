@@ -137,16 +137,24 @@ check('a refresh locks it', /[.] Locked/.test(await js(`document.querySelector('
 // ---- the same page on a joined Mac. Between it and the rulebook stands what Millryte is there: it passes everything on,
 // or gives an answer of its own, with its header.
 let instead = {}, came = [], lost = null, arrives
+const answer = (a, own) => own.cut ? a.destroy() : a.writeHead(own.code || 503, { 'Content-Type': 'text/plain; charset=utf-8', ...(own.word && { 'Millryte-Says': own.word }) }).end(own.text + '\n')
 const between = web((q, a) => {
   if (q.method == 'POST') came.push(q.url)
   const own = instead[q.url]
-  if (own) return q.resume().on('end', async () => {
-    await own.wait
-    a.writeHead(own.code || 503, { 'Content-Type': 'text/plain; charset=utf-8', ...(own.word && { 'Millryte-Says': own.word }) }).end(own.text + '\n')
-  })
+  if (own) return q.resume().on('end', async () => { await own.wait; answer(a, own) })
   const at = `127.0.0.1:${port}`, headers = { ...q.headers, host: at, ...(q.headers.origin && { origin: `http://${at}` }) }
-  q.pipe(request({ host: '127.0.0.1', port, path: q.url, method: q.method, headers }, async r => { if (lost && q.url == '/decide') { await lost; return a.destroy() } a.writeHead(r.statusCode, r.headers); r.pipe(a) }).on('error', () => a.destroy()))
+  q.pipe(request({ host: '127.0.0.1', port, path: q.url, method: q.method, headers }, r => {
+    if (lost && q.url == '/decide') return r.resume() && loses(a, lost)
+    a.writeHead(r.statusCode, r.headers); r.pipe(a)
+  }).on('error', () => a.destroy()))
 })
+// The rulebook has answered, and the browser gets something else: `own`, half an answer, or none.
+async function loses(a, { wait, own, half }) {
+  await wait
+  if (own) return answer(a, own)
+  if (!half) return a.destroy()
+  a.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': 999 }).write('{"message":'); setTimeout(() => a.destroy(), 100)
+}
 await new Promise(ok => between.listen(0, '127.0.0.1', ok))
 const joined = `http://127.0.0.1:${between.address().port}/`
 // A name can hold anything, so each has something that must not become HTML.
@@ -182,8 +190,10 @@ for (const a of Object.values(answers)) {
   check(`${a.word}, for the passphrase: that sentence, and it stays typed`, await until(is(alert, a.text)) && await js(`document.querySelector('input[type=password]').value`) == 'a long passphrase')
 }
 instead = {}; await submit(); await until(`!${asked} && !!document.querySelector('form textarea')`)
-await js(`${box} = 'my reason'`)
+const cancel = () => js(`[...document.querySelectorAll('form button')].find(b => b.textContent == 'Cancel').click()`)
 for (const a of Object.values(answers)) {
+  // A new form each time: one that had an unclear answer remembers it.
+  await cancel(); await js(`document.querySelector('[aria-label="Retire: R1"]').click()`); await js(`${box} = 'my reason'`)
   instead = { '/decide': a }; came = []
   const was = await js('token')
   await submit()
@@ -192,24 +202,76 @@ for (const a of Object.values(answers)) {
   check(`${a.word}: what was typed stays, the button works, and nothing is sent again`, await js(box) == 'my reason' && await js(ready) && came.filter(u => u == '/decide').length == 1)
   check(`${a.word}: the page stays unlocked`, !!was && await js('token') == was)
 }
+const recorded = 'The rulebook locked. Your first try was recorded. Unlock it and look.'
+const first_try = 'The rulebook locked. It is not known whether your first try was recorded. Unlock it and look.'
 // The rulebook was started again while the decision was under way, so the page is locked when the answer comes.
 instead = { '/decide': { ...answers.unknown, wait: new Promise(ok => arrives = ok) } }
 await js(`${alert.replace('.textContent', '')}.textContent = ''`); await submit(); await js(`token = ''`); arrives()
 check('locked meanwhile: still only that sentence, and not that nothing was saved', await until(is(alert, answers.unknown.text)) && !(await js(asked)) && !/nothing was saved/i.test(await js(said)) && await js(box) == 'my reason')
 instead = {}; await submit()
-check('pressing again asks for the passphrase, and the text comes back', await until(asked) && await unlock() && await js(box) == 'my reason')
+check('pressing again asks for the passphrase, and does not say that nothing was saved', await until(asked) && (await js(said)).includes(first_try) && !/nothing was saved/i.test(await js(said)))
+check('and the text comes back', await until(asked) && await unlock() && await js(box) == 'my reason')
 await submit()
 check('and the decision is recorded', await until(`/R1 retired/.test(${said})`))
 // The same with no answer at all, as it can happen on a Mac on its own: the rulebook records it, and the connection breaks.
 const retired = async key => (await (await fetch(`http://127.0.0.1:${port}/rules`)).json()).rules.some(r => r.key == key && r.state == 'retired')
 await js(`document.querySelector('[aria-label="Retire: R2"]').click()`); await until(`!!document.querySelector('form textarea')`)
 await js(`${box} = 'my other reason'`)
-lost = new Promise(ok => arrives = ok)
+lost = { wait: new Promise(ok => arrives = ok) }
 await submit(); for (let i = 0; i < 60 && !(await retired('R2')); i++) await sleep(50)
 await js(`token = ''`); arrives()
 check('recorded, but the answer is lost and the page locked: it does not say that nothing was saved', await until(`${ready} || ${asked}`) && await retired('R2') && !/nothing was saved/i.test(await js(said)) && await js(box) == 'my other reason')
 lost = null; await js('tick()')
 check('and the next reading shows it at the top', /2 active, 0 waiting for you, 2 retired/.test(await js(top)))
+// The first press was recorded, and nobody knows it. The page is locked by the time of the second one. "Edit" keeps the rule in the list.
+const edits = async key => (await (await fetch(`http://127.0.0.1:${port}/rules`)).json()).rules.find(r => r.key == key).history.filter(h => h.kind == 'edited').length
+const edit = async (key, text) => { await js(`document.querySelector('[aria-label="Edit: ${key}"]').click()`); if (await js(asked)) await unlock(); await js(`${box} = '${text}'`) }
+for (const [name, own, half] of [['no answer'], ['half an answer', null, true], ['unknown', answers.unknown], ['done', answers.done], ['a later word', answers.a_later_word], ['502 without a word', { code: 502, text: 'It cannot be shown here.' }]]) {
+  const had = await edits('R3'), text = `Edited, ${name}`
+  await edit('R3', text)
+  lost = { own, half }; await submit(); await until(`${ready} && ${alert} != ''`); lost = null
+  check(`${name}: the first press was recorded`, await edits('R3') == had + 1)
+  const says = name == 'done' ? recorded : first_try, other = name == 'done' ? first_try : recorded
+  for (const time of ['', ', and locked once more']) {
+    await js(`token = ''`); await submit()
+    check(`${name}${time}: pressing again says what is known of the first press, and not that nothing was saved`, await until(asked) && (await js(said)).includes(says) && !(await js(said)).includes(other) && !/nothing was saved/i.test(await js(said)))
+    check(`${name}${time}: the text comes back`, await unlock() && await js(box) == text)
+  }
+  await submit()
+  check(`${name}: and it is not recorded twice`, await until(`/this rule changed while you were reading it/.test(${alert})`) && await edits('R3') == had + 1)
+  await cancel()
+}
+// The last press without a normal answer is the one that counts.
+const not_known = 'It is not known whether this was done. Load the page again and look.', was_done = 'This was done. Load the page again.'
+for (const [one, two, says, beside] of [['done', 'unknown', first_try], ['unknown', 'done', recorded], ['done', 'not_done', recorded, was_done]]) {
+  await edit('R4', 'Never sent')
+  for (const word of [one, two]) { instead = { '/decide': answers[word] }; await submit(); await until(is(alert, word == two && beside || answers[word].text)) }
+  instead = {}; await js(`token = ''`); await submit()
+  check(`${one} and then ${two}: the right sentence`, await until(asked) && (await js(said)).includes(says))
+  await unlock(); await cancel()
+}
+// Any other refusal of a later press must not hide it either.
+const updating = { text: 'updating, try again in a moment' }, forbidden = { code: 403, text: 'use the page' }
+for (const [name, first, says] of [['done', answers.done, was_done], ['unknown', answers.unknown, not_known], ['no answer', { cut: true }, not_known]]) {
+  await edit('R4', 'Never sent')
+  instead = { '/decide': first }; await submit(); await until(`${ready} && ${alert} != ''`)
+  for (const later of [answers.unreachable, answers.not_done, answers.no_right, updating, forbidden]) {
+    await js(`document.querySelector('[role=alert]').textContent = ''`)
+    instead = { '/decide': later }; await submit()
+    check(`${name}, and then ${later.word || later.text}: it still says what is known of the first press`, await until(`${ready} && ${is(alert, says)}`) && await js(box) == 'Never sent')
+  }
+  instead = {}; await cancel()
+}
+for (const a of [answers.unreachable, answers.not_done, answers.no_right]) {
+  await edit('R4', 'Never sent')
+  instead = { '/decide': a }; await submit(); await until(is(alert, a.text)); instead = {}
+  await js(`token = ''`); await submit()
+  check(`${a.word}, and then locked: nothing was saved, and it says so`, await until(asked) && (await js(said)).includes('The rulebook locked, so nothing was saved. What you typed is kept, and comes back when you unlock.') && await edits('R4') == 0)
+  await unlock(); await cancel()
+}
+await edit('R4', 'Sent in the end')
+instead = { '/decide': answers.unknown }; await submit(); await until(is(alert, answers.unknown.text)); instead = {}; await submit()
+check('unknown, and then a press that goes through: shown as it is', await until(`/R4 edited/.test(${said}) && !document.querySelector('form')`) && await edits('R4') == 1 && !/not known/.test(await js(said)))
 
 const noted = `document.querySelector('#note').textContent`
 for (const a of Object.values(answers)) {

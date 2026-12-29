@@ -591,6 +591,16 @@ fn changes() -> Vec<String> {
 /// Millryte compares this file with its own list of what it passes on, before a release.
 #[test]
 fn the_list_of_page_changes_is_the_one_in_the_code() {
+    // A path can also be asked for outside the two matches. So every text in the code that is one has to be on the list.
+    let (code, _) = SERVE.split_once("#[cfg(test)]").unwrap();
+    for text in code.split('"') {
+        let (method, path) = text.split_once(' ').unwrap_or(("POST", text));
+        let is_path = path.len() > 1 && path.starts_with('/') && !path.contains(|c: char| c.is_whitespace());
+        if is_path && !["GET", "HEAD"].contains(&method) {
+            let route = format!("{method} {path}");
+            assert!(changes().contains(&route), "{route} is asked for outside the two matches");
+        }
+    }
     let want = changes().join("\n") + "\n";
     let has = std::fs::read_to_string("docs/page-changes.txt").unwrap_or_default();
     assert_eq!(has, want, "docs/page-changes.txt is old. It has to be:\n{want}");
