@@ -1,5 +1,6 @@
 //! `rulebook`: one set of rules for how we design, build, integrate and review.
 mod app;
+mod caller;
 mod link;
 mod mcp;
 mod millryte;
@@ -8,12 +9,14 @@ mod render;
 mod serve;
 mod store;
 
+use caller::Caller;
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
 use std::process::ExitCode;
 use store::{rule_id, Proposal, Store, Text};
 
-pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
+pub type Error = Box<dyn std::error::Error>;
+pub type Res<T> = Result<T, Error>;
 pub const GUIDE: &str = include_str!("guide.md");
 
 #[derive(Parser)]
@@ -157,17 +160,34 @@ fn main() -> ExitCode {
             } else {
                 eprintln!("rulebook: {e}");
             }
-            ExitCode::from(1)
+            // Not for this Mac or this caller. Everything else ends as it always did.
+            ExitCode::from(if e.is::<millryte::Stop>() { 78 } else { 1 })
         }
     }
 }
 
 fn run(cli: Cli) -> Res<()> {
+    let who = Caller::of_this_command();
+    if let Cmd::Mcp = cli.cmd {
+        return mcp::run(who);
+    }
+    let who = who?;
     if let Cmd::Guide = cli.cmd {
+        // It needs no store. But the first call on the Mac with the records is noted, whichever it is.
+        if let Ok(ours) = millryte::has_the_records() {
+            let who = who.or_here(ours)?;
+            if who.0.as_ref().is_some_and(|f| f.here) {
+                Store::open(who)?;
+            }
+        }
         print!("{GUIDE}");
         return Ok(());
     }
-    let mut s = Store::open()?;
+    let who = who.or_here(millryte::has_the_records()?)?;
+    if let (Cmd::Serve { .. }, Some(f)) = (&cli.cmd, who.0.as_ref().filter(|f| !f.here)) {
+        return Err(format!("the page is not opened for another Mac: {} has it at its own address", f.mac.name).into());
+    }
+    let mut s = Store::open(who)?;
     let out = match cli.cmd {
         Cmd::For { project, stage, proposed } => s.read(&project, &stage, proposed)?,
         Cmd::List { state, project } => s.list(state.as_deref(), project.as_deref())?,
@@ -182,8 +202,7 @@ fn run(cli: Cli) -> Res<()> {
         Cmd::Hindered { rule, on, note } => s.used(rule_id(&rule)?, false, &on, &note)?,
         Cmd::Name { name, project } => s.name(&name, &project)?,
         Cmd::Serve { port, hostname, .. } => return serve::run(s, port, hostname),
-        Cmd::Mcp => return mcp::run(s),
-        Cmd::Guide => unreachable!("handled above"),
+        Cmd::Mcp | Cmd::Guide => unreachable!("handled above"),
     };
     show(cli.json, out)
 }

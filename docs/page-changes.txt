@@ -1,0 +1,5 @@
+POST /choose
+POST /decide
+POST /setup
+POST /unlock
+POST /use

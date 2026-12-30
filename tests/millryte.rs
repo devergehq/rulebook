@@ -218,25 +218,35 @@ fn the_passphrase_and_decisions_of_the_version_before_still_count() {
     assert!(!b.text(&["for", "bakery", "build"]).contains("WARNING"));
 }
 
-/// `RULEBOOK_OLD` is a rulebook 0.1.3.
+/// `RULEBOOK_OLD` is the rulebook of the version before, which knows store 1 only.
 #[test]
 #[ignore = "needs the version before"]
 fn going_back_a_version_keeps_every_active_rule() {
     let old = std::env::var("RULEBOOK_OLD").expect("RULEBOOK_OLD");
     let b = Book::new();
-    let id = b.propose("One", "build", "everywhere");
+    let run = |args: &[&str]| {
+        let mut c = Command::new(&old);
+        let o = c.args(args).env("RULEBOOK_DB", b.db()).env("HOME", b.0.path()).output().unwrap();
+        (o.status.success(), String::from_utf8([o.stdout, o.stderr].concat()).unwrap())
+    };
+    // The version before begins, and this one goes on with its store.
+    let first = ["propose", "--statement", "One", "--prevents", "p", "--stages", "build", "--scope", "everywhere"];
+    assert!(run(&[&first[..], &["--evidence", "o/r#1"]].concat()).0);
     let p = b.serve();
     let t = p.choose();
-    assert_eq!(p.decide(&b, &t, id, "activate", json!({})).0, 200);
+    assert_eq!(p.decide(&b, &t, 1, "activate", json!({})).0, 200);
     drop(p);
-    let run = |args: &[&str]| {
-        let o = Command::new(&old).args(args).env("RULEBOOK_DB", b.db()).output().unwrap();
-        String::from_utf8([o.stdout, o.stderr].concat()).unwrap()
-    };
-    assert!(run(&["--version"]).contains("0.1.3"));
-    let v: Value = serde_json::from_str(&run(&["--json", "for", "bakery", "build"])).unwrap();
-    assert_eq!(v["rules"][0]["key"], "R1");
-    assert_eq!(v["unsigned"], json!([]));
+    let before = bytes(&b.db());
+    for args in [&["for", "bakery", "build"][..], &["applied", "R1", "--on", "x", "--note", "y"], &["mcp"]] {
+        let (ok, said) = run(args);
+        assert!(!ok && said.contains("version 2") && said.contains("Nothing was changed"), "{args:?}: {said}");
+    }
+    assert!(before == bytes(&b.db()), "refused, to the byte");
+    b.sql(common::BACK).unwrap();
+    let v: Value = serde_json::from_str(&run(&["--json", "for", "bakery", "build"]).1).unwrap();
+    assert_eq!((&v["rules"][0]["key"], &v["unsigned"]), (&json!("R1"), &json!([])));
+    assert!(run(&["applied", "R1", "--on", "x", "--note", "y"]).0, "and it writes again");
+    assert_eq!(b.show(1)["applied"][0]["note"], "y", "and this one takes that store again");
 }
 
 // ---- the start line, ports and names
@@ -421,7 +431,7 @@ fn health_comes_from_the_store() {
     std::fs::copy("tests/made-by-0.1.3.db", b.db()).unwrap();
     let app = App::new(&b, json!({}));
     let v = app.health();
-    let store = json!({ "path": b.db(), "version": 1, "counts": { "rules": 3, "events": 5, "active": 2 } });
+    let store = json!({ "path": b.db(), "version": 2, "counts": { "rules": 3, "events": 5, "active": 2 } });
     assert_eq!(v["store"], store);
     let set = v["passphrase_set_at"].as_str().unwrap();
     assert!(set.len() == 20 && set.contains('T') && set.ends_with('Z'), "{set}");
@@ -495,6 +505,159 @@ fn while_changes_are_off_nothing_is_decided() {
     soon("changes are off", || app.health()["changes"] == false);
     assert_eq!(app.post("/decide", retire).0, 503);
     assert_eq!(b.keys("bakery", "build"), ["R2"]);
+}
+
+// ---- several Macs. The rest is in macs.rs
+
+fn key(short: &str) -> String {
+    short.repeat(16)
+}
+
+#[test]
+fn the_app_says_which_mac_this_is_and_the_page_notes_it_before_anything_else() {
+    let tower = json!({ "mac": { "id": key("c01d"), "name": "Tower" } });
+    let b = Book::new();
+    b.propose("One", "build", "everywhere");
+    let app = App::new(&b, json!({}));
+    assert!(app.health().get("old_rows_mac").is_none(), "a Mac that was never joined says nothing about it");
+    drop(app);
+    assert!(b.show(1).get("proposed_from").is_none());
+
+    // While an update may put the store back, nothing is written.
+    let before = bytes(&b.db());
+    let mut app = App::new(&b, json!({ "mac": tower["mac"], "changes": false }));
+    assert_eq!(app.health()["old_rows_mac"], json!(null));
+    assert!(before == bytes(&b.db()), "the store is unchanged");
+    app.say(r#"{"changes":true}"#);
+    soon("it is noted", || app.health()["old_rows_mac"] == key("c01d"));
+    drop(app);
+    assert_eq!(b.show(1)["proposed_from"]["mac"], "Tower");
+
+    // Moved twice since: the old rows stay with the first.
+    for (id, name) in [("b0b0", "Studio"), ("cafe", "Newer")] {
+        let app = App::new(&b, json!({ "mac": { "id": key(id), "name": name } }));
+        assert_eq!(app.health()["old_rows_mac"], key("c01d"));
+        assert_eq!(b.show(1)["proposed_from"]["mac"], "Tower");
+    }
+    let (code, why) = App::new(&b, json!({ "mac": { "name": "Tower" } })).end();
+    assert!(code == Some(64) && why.contains("`mac`"), "{why}");
+
+    let mut c = b.cmd();
+    c.env("MILLRYTE_CALLER", "{");
+    let (code, why) = App::with(c, &b, json!({})).end();
+    assert!(code == Some(78) && why.contains("MILLRYTE_CALLER"), "{why}");
+    let b = Book::new();
+    std::fs::create_dir(b.0.path().join(".millryte")).unwrap();
+    std::fs::write(b.0.path().join(".millryte/mac.json"), "{").unwrap();
+    let (code, why) = App::new(&b, json!({})).end();
+    assert!(code == Some(78) && why.contains("Nothing was done"), "{why}");
+    assert!(!b.db().exists());
+}
+
+/// What the app said at the start is not the last word: the file is read again for each request.
+#[test]
+fn a_page_of_the_app_looks_at_the_file_again() {
+    let b = Book::new();
+    b.propose("One", "build", "everywhere");
+    let app = App::new(&b, json!({ "mac": { "id": key("c01d"), "name": "Tower" } }));
+    let write = |v: Value| {
+        std::fs::create_dir_all(b.0.path().join(".millryte")).unwrap();
+        std::fs::write(b.0.path().join(".millryte/mac.json"), v.to_string()).unwrap();
+    };
+    write(json!({ "format": 1, "role": "records", "id": key("c01d"), "name": "Newer", "macs": [] }));
+    for _ in 0..2 {
+        assert!(app.get("/rules").2.contains(r#""mac":"Newer""#));
+        assert_eq!(b.show(1)["proposed_from"]["mac"], "Newer", "a command and the page keep the same name");
+    }
+    let tower = json!({ "id": key("c01d"), "name": "Tower" });
+    write(json!({ "format": 1, "role": "joined", "id": key("3b6a"), "name": "Laptop", "records": tower, "macs": [] }));
+    let before = bytes(&b.db());
+    assert_eq!(app.get("/rules").0, 503);
+    for path in ["/setup", "/choose", "/unlock", "/decide"] {
+        let (code, _, said) = app.post(path, json!({}));
+        assert!(code == 503 && said.contains("joined to Tower"), "{path}: {code} {said}");
+    }
+    assert!(before == bytes(&b.db()), "nothing was written");
+}
+
+/// Agreement, addition A8.
+#[test]
+fn the_app_and_the_file_name_the_same_mac_or_nothing_is_done() {
+    let b = Book::new();
+    let write = |id: &str| {
+        std::fs::create_dir_all(b.0.path().join(".millryte")).unwrap();
+        let v = json!({ "format": 1, "role": "records", "id": key(id), "name": "Tower", "macs": [] });
+        std::fs::write(b.0.path().join(".millryte/mac.json"), v.to_string()).unwrap();
+    };
+    let tower = json!({ "mac": { "id": key("c01d"), "name": "Tower" } });
+    write("b0b0");
+    let refused = || {
+        let (code, why) = App::new(&b, tower.clone()).end();
+        assert!(code == Some(78) && why.contains("another Mac"), "{why}");
+    };
+    refused();
+    assert!(!b.db().exists(), "no store was made");
+
+    write("c01d");
+    b.propose("One", "build", "everywhere");
+    let app = App::new(&b, tower.clone());
+    assert_eq!(app.health()["old_rows_mac"], key("c01d"));
+    write("b0b0");
+    let before = bytes(&b.db());
+    for path in ["/", "/rules", "/health"] {
+        assert_eq!(app.get(path).0, 503, "{path}");
+    }
+    assert_eq!(app.health()["status"], "failing");
+    for path in ["/use", "/decide"] {
+        assert_eq!(app.post(path, json!({})).0, 503, "{path}");
+    }
+    refused();
+    assert!(before == bytes(&b.db()), "nothing was written");
+    write("c01d");
+    assert_eq!(app.get("/health").0, 200);
+}
+
+/// Agreement, addition A4: a move starts the page on a copy, on a Mac that is still joined.
+#[test]
+fn a_copy_is_checked_on_a_joined_mac_and_stays_as_it_was() {
+    let b = Book::new();
+    b.propose("One", "build", "everywhere");
+    let old = App::new(&b, json!({ "mac": { "id": key("c01d"), "name": "Tower" } }));
+    assert_eq!(old.health()["old_rows_mac"], key("c01d"));
+    drop(old);
+    let folder = b.0.path().join("copy");
+    std::fs::create_dir(&folder).unwrap();
+    let db = folder.join("rulebook.db");
+    copy(&b.db(), &db);
+    std::fs::create_dir(b.0.path().join(".millryte")).unwrap();
+    let tower = json!({ "id": key("c01d"), "name": "Tower" });
+    let joined = json!({ "format": 1, "role": "joined", "id": key("b0b0"), "name": "Studio", "records": tower });
+    std::fs::write(b.0.path().join(".millryte/mac.json"), joined.to_string()).unwrap();
+    let files = || {
+        let mut all: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().path()).collect();
+        all.sort();
+        all.into_iter().map(|p| (p.clone(), std::fs::read(p).unwrap())).collect::<Vec<_>>()
+    };
+    let (before, original) = (files(), bytes(&b.db()));
+
+    let studio = json!({ "id": key("b0b0"), "name": "Studio" });
+    let mut c = b.cmd();
+    c.env("MILLRYTE_SAFE_MODE", "1").env("RULEBOOK_DB", &db);
+    let mut app = App::with(c, &b, json!({ "mac": studio, "changes": false, "hostname": null }));
+    assert_eq!(app.health()["old_rows_mac"], key("c01d"));
+    // `mac.json` is not read here, so any object is taken.
+    for (here, mac) in [(true, "b0b0"), (false, "c01d"), (true, "c01d"), (false, "b0b0")] {
+        let o = json!({ "format": 1, "mac": key(mac), "mac_name": "Any", "here": here, "sign_off": false });
+        let req = format!("GET /rules HTTP/1.1\r\nHost: {}\r\nMillryte-Caller: {o}\r\n\r\n", app.own());
+        assert_eq!(ask(app.v4(), &req).0, 200, "{o}");
+    }
+    drop(app.input.take());
+    assert_eq!(app.end().0, Some(0));
+    assert!(files() == before, "the copy is as it was, and nothing is beside it");
+    assert!(bytes(&b.db()) == original, "the store it was copied from, too");
+    assert!(!b.0.path().join(".rulebook").exists(), "the usual store was not made");
+    // As it is usually started, it refuses.
+    assert_eq!(App::new(&b, json!({ "mac": studio, "changes": false })).end().0, Some(78));
 }
 
 // ---- the lock
@@ -947,13 +1110,13 @@ fn a_newer_store_is_refused_to_the_byte() {
         if wal {
             db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;").unwrap();
         }
-        db.execute_batch("PRAGMA user_version=2;").unwrap();
+        db.execute_batch("PRAGMA user_version=3;").unwrap();
         // Copied while it is open, so the -wal is still there and holds the new number.
         copy(&made, &b.db());
         let before = bytes(&b.db());
         assert_eq!(!before[1].is_empty(), wal);
         let refusal = format!(
-            "this store is version 2, and the rulebook {} reads up to 1. Nothing was changed. Update the rulebook.",
+            "this store is version 3, and the rulebook {} reads up to 2. Nothing was changed. Update the rulebook.",
             env!("CARGO_PKG_VERSION")
         );
         for args in [&["list"][..], &["name", "x", "bakery"], &["mcp"], &["serve", "--port", "0"]] {
@@ -973,7 +1136,7 @@ fn a_write_that_was_cut_off_is_put_back_first() {
         std::fs::copy("tests/made-by-0.1.3.db", &made).unwrap();
         let db = rusqlite::Connection::open(&made).unwrap();
         if newer {
-            db.execute_batch("PRAGMA user_version=2").unwrap();
+            db.execute_batch("PRAGMA user_version=3").unwrap();
         }
         // More than fits in memory, so half of it is in the file when the program is "killed".
         db.execute_batch("PRAGMA cache_size=1; BEGIN;").unwrap();
@@ -987,14 +1150,14 @@ fn a_write_that_was_cut_off_is_put_back_first() {
         assert!(ro.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).is_err(), "it cannot just be read");
         drop(ro);
         if newer {
-            assert!(b.err(&["list"]).contains("version 2"));
+            assert!(b.err(&["list"]).contains("version 3"));
         } else {
             assert_eq!(b.keys("bakery", "build"), ["R1", "R2"]);
         }
         let after = rusqlite::Connection::open(b.db()).unwrap();
         let n = |sql: &str| after.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(n("SELECT count(*) FROM names"), 0, "nothing half written");
-        assert_eq!(n("PRAGMA user_version"), if newer { 2 } else { 1 });
+        assert_eq!(n("PRAGMA user_version"), if newer { 3 } else { 2 });
     }
 }
 
