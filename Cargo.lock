@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "rulebook"
-version = "0.2.6"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "block2",
