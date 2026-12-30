@@ -1,0 +1,236 @@
+[
+  {
+    "description": "The active rules for a project and stage. Read them before you start.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "project": {
+          "description": "bakery, lighthouse or owner/repo",
+          "type": "string"
+        },
+        "proposed": {
+          "description": "Also show proposals, which are not in force",
+          "type": "boolean"
+        },
+        "stage": {
+          "description": "design, build, integrate or review",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project",
+        "stage"
+      ],
+      "type": "object"
+    },
+    "name": "rulebook_for"
+  },
+  {
+    "description": "Every rule, with its state.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "project": {
+          "description": "Only this project's rules, and the ones for everywhere",
+          "type": "string"
+        },
+        "state": {
+          "description": "proposed, active or retired",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "rulebook_list"
+  },
+  {
+    "description": "One rule in full: evidence, arguments, use and history.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "rule": {
+          "description": "The rule, such as R7",
+          "type": "string"
+        }
+      },
+      "required": [
+        "rule"
+      ],
+      "type": "object"
+    },
+    "name": "rulebook_show"
+  },
+  {
+    "description": "Propose a rule from something that went wrong more than once. The user decides.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "description": "Each `place` or `place | what it shows`",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "from_post": {
+          "description": "A Floor post it came from. It becomes evidence, and the thread is told",
+          "type": "integer"
+        },
+        "prevents": {
+          "description": "What goes wrong without it",
+          "type": "string"
+        },
+        "scope": {
+          "description": "`everywhere`, or one project such as bakery or owner/repo",
+          "type": "string"
+        },
+        "stages": {
+          "description": "Any of design, build, integrate, review",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "statement": {
+          "description": "What to do, in one plain sentence",
+          "type": "string"
+        },
+        "why": {
+          "description": "Why it is worth a rule",
+          "type": "string"
+        }
+      },
+      "required": [
+        "statement",
+        "prevents",
+        "stages",
+        "scope"
+      ],
+      "type": "object"
+    },
+    "name": "rulebook_propose"
+  },
+  {
+    "description": "Improve the wording of a proposal. Leave out what stays the same.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "prevents": {
+          "description": "What goes wrong without it",
+          "type": "string"
+        },
+        "rule": {
+          "description": "The rule, such as R7",
+          "type": "string"
+        },
+        "scope": {
+          "description": "`everywhere`, or one project such as bakery or owner/repo",
+          "type": "string"
+        },
+        "stages": {
+          "description": "Any of design, build, integrate, review",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "statement": {
+          "description": "What to do, in one plain sentence",
+          "type": "string"
+        }
+      },
+      "required": [
+        "rule"
+      ],
+      "type": "object"
+    },
+    "name": "rulebook_reword"
+  },
+  {
+    "description": "Add evidence to a rule.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "rule": {
+          "description": "The rule, such as R7",
+          "type": "string"
+        },
+        "text": {
+          "description": "`place` or `place | what it shows`",
+          "type": "string"
+        }
+      },
+      "required": [
+        "rule",
+        "text"
+      ],
+      "type": "object"
+    },
+    "name": "rulebook_evidence"
+  },
+  {
+    "description": "Argue against a rule, or about its wording.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "rule": {
+          "description": "The rule, such as R7",
+          "type": "string"
+        },
+        "text": {
+          "description": "Your argument",
+          "type": "string"
+        }
+      },
+      "required": [
+        "rule",
+        "text"
+      ],
+      "type": "object"
+    },
+    "name": "rulebook_argue"
+  },
+  {
+    "description": "Record that an active rule changed what you did, or got in the way.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "helped": {
+          "description": "true: it changed what you did. false: it got in the way",
+          "type": "boolean"
+        },
+        "note": {
+          "description": "What it changed, or what it cost",
+          "type": "string"
+        },
+        "on": {
+          "description": "The pull request, ticket or session",
+          "type": "string"
+        },
+        "rule": {
+          "description": "The rule, such as R7",
+          "type": "string"
+        }
+      },
+      "required": [
+        "rule",
+        "helped",
+        "on",
+        "note"
+      ],
+      "type": "object"
+    },
+    "name": "rulebook_used"
+  },
+  {
+    "description": "How the rulebook works, in full.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "required": [],
+      "type": "object"
+    },
+    "name": "rulebook_guide"
+  }
+]
