@@ -798,8 +798,10 @@ fn looking_back_nothing_changed_on_a_mac_that_never_joined() {
         (said, rows(&b.db()).iter().map(|r| hide(r.as_bytes())).collect::<Vec<_>>(), left)
     };
     let (was, is) = (play(&old), play(env!("CARGO_BIN_EXE_rulebook")));
-    for (was, is) in was.0.iter().zip(&is.0) {
-        assert_eq!(was, is);
+    for ((code, out, err), is) in was.0.into_iter().zip(&is.0) {
+        // Since 0.3.1 the list of rules says how many there are.
+        let out = out.replace("Active rules for build in", "2 active rules for build in");
+        assert_eq!(&(code, out, err), is);
     }
     assert_eq!((was.1, was.2), (is.1, is.2), "the rows, and the files that are left");
 }

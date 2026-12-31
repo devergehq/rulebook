@@ -349,4 +349,26 @@ await go(own + '/'); await js(`document.querySelectorAll('nav button')[1].click(
 check('and then each rule says why, in place of its buttons', await js(does) == 0 && (await js(said)).split('Laptop may not decide about rules. You can allow that in Millryte on the Mac with the rulebook.').length == 4)
 tool.stdin.end()
 check('it ends with the app', await new Promise(r => tool.on('exit', c => r(c === 0))))
+
+// ---- with many active rules: each is on the page, and one far down can be changed. On this Mac again.
+await send('Network.setExtraHTTPHeaders', { headers: {} })
+const many = { ...env, RULEBOOK_DB: join(dir, 'many.db') }, MANY = 60
+for (let i = 1; i <= MANY; i++) execFileSync(bin, ['propose', '--statement', `Many, number ${i}.`, '--prevents', 'a thing', '--stages', 'build', '--scope', i % 2 ? 'everywhere' : 'bakery', '--evidence', 'o/r#1'], { env: many })
+const full = spawn('script', ['-q', '/dev/null', bin, 'serve', '--port', '0'], { env: many, stdio: ['ignore', 'pipe', 'pipe'] }); kids.push(full)
+const [, there, right] = (await line(full.stdout, /(http:\S+#setup=[0-9a-f]{64})/)).match(/^(.*)\/#setup=(.*)$/)
+const tell_it = async (url, body) => (await fetch(there + url, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: there }, body: JSON.stringify(body) })).json()
+const pass = 'a long passphrase', { token } = await tell_it('/choose', { passphrase: pass, token: (await tell_it('/setup', { token: right })).token })
+for (const r of (await (await fetch(`${there}/rules`)).json()).rules) await tell_it('/decide', { token, id: r.id, seen: r.last_event, action: 'activate', why: '', statement: r.statement, prevents: r.prevents, stages: r.stages, scope: r.scope })
+await go(`${there}/`).catch(() => {}); await until(`/${MANY} active/.test(${top})`)
+await js(`document.querySelectorAll('nav button')[1].click()`)
+const cards = `[...document.querySelectorAll('article')].filter(a => a.offsetHeight > 0).map(a => a.querySelector('h2').textContent)`
+check(`with ${MANY} active rules, each one is on the page`, JSON.stringify(await js(cards)) == JSON.stringify(Array.from({ length: MANY }, (_, i) => `Many, number ${i + 1}.`)))
+check('and the search of the browser finds the last one', await js(`window.find('Many, number ${MANY}.')`))
+await js(`document.querySelector('nav select').value = 'bakery'; document.querySelector('nav select').onchange()`)
+check('and those of one project alone', await js(`document.querySelectorAll('article').length`) == MANY / 2)
+await js(`document.querySelector('[aria-label="Edit: R${MANY}"]').click()`); await unlock()
+check('the form of the last one opens in view', await js(`(r => r.top >= 0 && r.bottom <= innerHeight)(document.activeElement.getBoundingClientRect()) && document.activeElement.tagName == 'TEXTAREA'`))
+await js(`${box} = 'Many, changed.'`); await submit()
+check('and is saved', await until(`/R${MANY} edited/.test(${said})`) && (await js(cards)).at(-1) == 'Many, changed.')
+full.kill()
 finish(results.every(Boolean) ? 0 : 1)

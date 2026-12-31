@@ -72,7 +72,9 @@ fn reading(v: &Value, by: By, out: &mut Vec<String>) {
     let n = rows(v, "rules").count();
     match n {
         0 => out.push(format!("No active rules for {stage} in {project}.")),
-        _ => out.push(format!("Active rules for {stage} in {project}. Follow them, or say why one does not fit:")),
+        // How many, so that whoever reads only a part of a long list can tell.
+        1 => out.push(format!("1 active rule for {stage} in {project}. Follow it, or say why it does not fit:")),
+        _ => out.push(format!("{n} active rules for {stage} in {project}. Follow them, or say why one does not fit:")),
     }
     out.extend(rows(v, "rules").map(|r| line(r, project)));
     if v["known_project"] == false {
