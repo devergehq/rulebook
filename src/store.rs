@@ -12,9 +12,8 @@ use std::process::Command;
 
 pub const STAGES: [&str; 4] = ["design", "build", "integrate", "review"];
 pub const EVERYWHERE: &str = "everywhere";
-/// Rules are read every time, so they are short, and there are few of them.
+/// Rules are read every time, so they are short. How many are active is up to the user: there is no limit.
 pub const MAX_LINE: usize = 280;
-pub const MAX_ACTIVE: usize = 12;
 const MAX_TEXT: usize = 4_000;
 const VERSION: i64 = 2;
 
@@ -691,7 +690,6 @@ impl Store {
         let (kind, data) = match (action, state.as_str()) {
             ("activate", "proposed" | "retired") | ("edit", "active") => {
                 let t = self.check(t)?;
-                self.room(id, &t)?;
                 let d = json!({ "statement": t.statement, "prevents": t.prevents, "stages": t.stages, "scope": t.scope, "why": why });
                 (if action == "edit" { "edited" } else { "activated" }, d)
             }
@@ -724,29 +722,6 @@ impl Store {
         came_from(&tx, Some(next), None, from)?;
         tx.commit()?;
         Ok(json!({ "message": format!("R{id} {kind}.") }))
-    }
-
-    /// Refuses the rule that would make some project's list too long to read every time.
-    fn room(&self, id: i64, t: &Text) -> Res<()> {
-        let active: Vec<Value> = self.all()?.into_iter().filter(|r| r["state"] == "active" && r["id"] != id).collect();
-        let mut projects: Vec<&str> = active.iter().filter_map(|r| r["scope"].as_str()).collect();
-        projects.push(EVERYWHERE);
-        if t.scope != EVERYWHERE {
-            projects = vec![&t.scope];
-        }
-        for s in &t.stages {
-            for p in &projects {
-                let n = active
-                    .iter()
-                    .filter(|r| r["scope"] == EVERYWHERE || r["scope"] == *p)
-                    .filter(|r| r["stages"].as_array().is_some_and(|x| x.iter().any(|y| y == s.as_str())))
-                    .count();
-                if n >= MAX_ACTIVE {
-                    return Err(format!("{p} already has {MAX_ACTIVE} active rules for {s}. Retire one first").into());
-                }
-            }
-        }
-        Ok(())
     }
 }
 

@@ -108,7 +108,7 @@ A store written by a newer version is refused, with nothing changed.
 
     cargo test
     cargo test -- --ignored link                                # needs a Developer ID identity; temporary launchd jobs
-    RULEBOOK_OLD=<path to 0.2.6> cargo test -- --ignored back   # beside the version before, and going back to it
+    RULEBOOK_OLD=<path to 0.2.6> cargo test -- --ignored back   # beside 0.2.6, and going back to it
     node tests/page.mjs                                         # needs Chrome and Node 22 or later
 
 ## Contributing

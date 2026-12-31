@@ -272,18 +272,58 @@ fn a_floor_post_becomes_a_proposal_that_links_both_ways() {
 }
 
 #[test]
-fn the_list_for_one_stage_stays_short() {
+fn any_number_of_rules_can_be_active() {
     let b = Book::new();
     let p = b.serve();
     let t = p.choose();
-    for i in 1..=13 {
-        b.propose(&format!("Rule number {i}"), "build", if i % 2 == 0 { "bakery" } else { "everywhere" });
+    let add = |stage: &str, scope: &str| {
+        let id = b.propose(&format!("A rule for {stage}, {scope}"), stage, scope);
+        assert_eq!(p.decide(&b, &t, id, "activate", json!({})), (200, format!("{{\"message\":\"R{id} activated.\"}}")));
+        id
+    };
+    for i in 0..12 {
+        add("build", if i % 2 == 0 { "bakery" } else { "everywhere" });
     }
-    for i in 1..=12 {
-        assert_eq!(p.decide(&b, &t, i, "activate", json!({})).0, 200, "{i}");
+    add("build", "bakery");
+    assert_eq!(b.keys("bakery", "build").len(), 13, "one more for the project");
+    add("build", "everywhere");
+    assert_eq!(b.keys("bakery", "build").len(), 14, "one more for everywhere");
+    let other = add("review", "bakery");
+    assert_eq!(p.decide(&b, &t, other, "edit", json!({ "stages": ["build", "review"] })).0, 200);
+    assert_eq!(b.keys("bakery", "build").len(), 15, "an active one, edited to cover this stage too");
+    // Nobody else can do it, however many there are.
+    let next = b.propose("One more", "build", "bakery");
+    assert_eq!(p.decide(&b, "", next, "activate", json!({})).0, 401);
+    assert_eq!(p.decide(&b, "", other, "edit", json!({ "statement": "Mine" })).0, 401);
+    assert_eq!(p.decide(&b, "", other, "retire", json!({})).0, 401);
+    assert_eq!(b.keys("bakery", "build").len(), 15);
+}
+
+#[test]
+fn a_long_list_is_given_whole_and_says_how_long_it_is() {
+    let b = Book::new();
+    let p = b.serve();
+    let t = p.choose();
+    // As long as a rule can be, so that this is the longest answer that 60 can make.
+    let long = |i: i64| format!("Rule number {i} {}", "x".repeat(280)).chars().take(280).collect::<String>();
+    for i in 1..=60 {
+        let id = b.propose(&long(i), "build", if i % 2 == 0 { "bakery" } else { "everywhere" });
+        assert_eq!(p.decide(&b, &t, id, "activate", json!({ "prevents": long(i) })).0, 200, "{i}");
     }
-    let (code, why) = p.decide(&b, &t, 13, "activate", json!({}));
-    assert_eq!(code, 400);
-    assert!(why.contains("Retire one first"), "{why}");
-    assert_eq!(p.decide(&b, &t, 13, "activate", json!({ "stages": ["review"] })).0, 200);
+    let all: Vec<_> = (1..=60).map(|i| format!("R{i}")).collect();
+    assert_eq!(b.keys("bakery", "build"), all);
+    let mut c = b.cmd().arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "rulebook_for", "arguments": { "project": "bakery", "stage": "build" } } });
+    writeln!(c.stdin.take().unwrap(), "{call}").unwrap();
+    let v: Value = serde_json::from_slice(&c.wait_with_output().unwrap().stdout).unwrap();
+    let tool = v["result"]["content"][0]["text"].as_str().unwrap().to_string();
+    for text in [b.text(&["for", "bakery", "build"]), tool] {
+        assert!(text.starts_with("60 active rules for build in bakery."), "{text}");
+        for i in 1..=60 {
+            assert_eq!(text.matches(&long(i)).count(), 2, "R{i}: what to do, and what it prevents");
+        }
+    }
+    let (code, page) = p.get("/rules");
+    let page: Value = serde_json::from_str(&page).unwrap();
+    assert_eq!((code, page["rules"].as_array().unwrap().len()), (200, 60));
 }
