@@ -370,5 +370,12 @@ await js(`document.querySelector('[aria-label="Edit: R${MANY}"]').click()`); awa
 check('the form of the last one opens in view', await js(`(r => r.top >= 0 && r.bottom <= innerHeight)(document.activeElement.getBoundingClientRect()) && document.activeElement.tagName == 'TEXTAREA'`))
 await js(`${box} = 'Many, changed.'`); await submit()
 check('and is saved', await until(`/R${MANY} edited/.test(${said})`) && (await js(cards)).at(-1) == 'Many, changed.')
+// ---- an entry that the user did not sign: what the warning says for one rule, and for several
+const forge = rule => execFileSync('sqlite3', [many.RULEBOOK_DB, `INSERT INTO events (rule_id,at,by_whom,kind,data) VALUES (${rule},datetime('now'),'the user','retired','{"why":"x"}')`])
+check('with nothing unsigned there is no warning', !/signature/.test(await js(noted)))
+forge(1); await go(`${there}/`)
+check('one unsigned rule is named, and the warning says that the decision can be your own', await until(`/^R1: .*can also be a decision of your own.*check that the rule is as you want it. If not, decide again/.test(${noted})`))
+forge(2); await go(`${there}/`)
+check('and several', await until(`/^R1, R2: .*check that each rule is as you want it/.test(${noted})`))
 full.kill()
 finish(results.every(Boolean) ? 0 : 1)

@@ -52,7 +52,7 @@ function say(text, cls) { message = text ? [text, cls] : null; note() }
 function note() {
   const out = []
   const bad = data ? data.rules.filter(r => r.unsigned) : []
-  if (bad.length) out.push(E('p', `${bad.map(r => r.key).join(', ')}: someone recorded a decision without your signature. It has been ignored. See the history of the rule.`, 'warn bad'))
+  if (bad.length) out.push(E('p', `${bad.map(r => r.key).join(', ')}: the history has an entry without a valid signature from you, and that entry was ignored. Something other than this page may have written or changed it. It can also be a decision of your own, such as one from before you chose a new passphrase. Look at the history, and check that ${bad.length > 1 ? 'each rule is' : 'the rule is'} as you want it. If not, decide again. This warning stays, because the history is kept.`, 'warn bad'))
   if (message) out.push(E('p', message[0], 'warn ' + message[1]))
   $('note').replaceChildren(...out)
 }
