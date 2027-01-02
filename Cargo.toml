@@ -1,6 +1,6 @@
 [package]
 name = "rulebook"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 license = "Apache-2.0"
 description = "One set of rules for how we design, build, integrate and review."
