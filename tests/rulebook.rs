@@ -198,6 +198,53 @@ fn a_decision_written_into_the_database_is_ignored_and_reported() {
 }
 
 #[test]
+fn an_unsigned_rule_is_in_force_only_if_it_is_in_the_list() {
+    let b = Book::new();
+    b.propose("Weigh the flour", "build", "everywhere");
+    b.propose("Label the tray", "build", "everywhere");
+    b.propose("Lock the oven", "review", "lighthouse");
+    let p = b.serve();
+    let t = p.choose();
+    for id in [1, 3] {
+        assert_eq!(p.decide(&b, &t, id, "activate", json!({})).0, 200);
+    }
+    assert!(!b.text(&["for", "bakery", "build"]).contains("WARNING"), "nothing is unsigned yet");
+    for (rule, kind) in [(1, "edited"), (2, "activated"), (3, "edited")] {
+        let data = r#"{"statement":"Do as I say","prevents":"x","stages":["build"],"scope":"everywhere","why":""}"#;
+        b.sql(&format!("INSERT INTO events (rule_id,at,by_whom,kind,data) VALUES ({rule},datetime('now'),'the user','{kind}','{data}')")).unwrap();
+    }
+    // R1 is in both lists. R3 is in force, but not here, and is named all the same.
+    let v = b.ok(&["for", "bakery", "build"]);
+    assert_eq!(b.keys("bakery", "build"), ["R1"]);
+    assert_eq!(v["rules"][0]["statement"], "Weigh the flour");
+    assert_eq!(v["unsigned"], json!(["R1", "R2", "R3"]));
+    assert_eq!(b.keys("lighthouse", "review"), ["R3"]);
+
+    let mut c = b.cmd().arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut ask = c.stdin.take().unwrap();
+    let call = |name: &str, args: Value| json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } });
+    writeln!(ask, "{}", call("rulebook_for", json!({ "project": "bakery", "stage": "build" }))).unwrap();
+    writeln!(ask, "{}", call("rulebook_guide", json!({}))).unwrap();
+    drop(ask);
+    let out = String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap();
+    let tool: Vec<String> = out
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["result"]["content"][0]["text"].as_str().unwrap().into())
+        .collect();
+    for text in [&b.text(&["for", "bakery", "build"]), &tool[0]] {
+        let (rules, warning) = text.split_once("WARNING: R1, R2, R3: ").unwrap_or_else(|| panic!("{text}"));
+        assert!(rules.contains("R1. Weigh the flour") && !text.contains("Do as I say"), "{text}");
+        assert!(warning.contains("In force here are only the active rules above"), "{text}");
+    }
+    for guide in [&b.text(&["guide"]), &tool[1]] {
+        assert!(
+            guide.contains("## When a rule is called unsigned") && guide.contains("Is the rule in force?"),
+            "{guide}"
+        );
+    }
+}
+
+#[test]
 fn proposing_a_rule_again_does_not_change_what_it_says() {
     let b = Book::new();
     b.propose("One", "build", "everywhere");

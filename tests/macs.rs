@@ -801,7 +801,13 @@ fn looking_back_nothing_changed_on_a_mac_that_never_joined() {
     for ((code, out, err), is) in was.0.into_iter().zip(&is.0) {
         // Since 0.3.1 the list of rules says how many there are.
         let out = out.replace("Active rules for build in", "2 active rules for build in");
-        assert_eq!(&(code, out, err), is);
+        // Since DEV-2313 the guide has one more part.
+        let mut is = is.clone();
+        if let Some(from) = is.1.find("## When a rule is called unsigned") {
+            let to = is.1.find("## While you work").expect("the part that comes next");
+            is.1.replace_range(from..to, "");
+        }
+        assert_eq!((code, out, err), is);
     }
     assert_eq!((was.1, was.2), (is.1, is.2), "the rows, and the files that are left");
 }

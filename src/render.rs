@@ -83,7 +83,8 @@ fn reading(v: &Value, by: By, out: &mut Vec<String>) {
     let unsigned: Vec<_> = rows(v, "unsigned").filter_map(Value::as_str).collect();
     if !unsigned.is_empty() {
         out.push(format!(
-            "WARNING: {} has a decision the user did not sign. It was ignored. Tell the user.",
+            "WARNING: {}: the history has an entry without a valid signature from the user, and that entry was ignored. \
+             In force here are only the active rules above, as they are worded there. Tell the user. The guide says more.",
             unsigned.join(", ")
         ));
     }

@@ -7,6 +7,18 @@ One set of rules for how we design, build, integrate and review, across every pr
 `rulebook for <project> <stage>`: the active rules. The project can be `bakery`, `lighthouse` or `owner/repo`. The stage is
 `design`, `build`, `integrate` or `review`. Follow them. If one does not fit, say so in your work and record it.
 
+## When a rule is called unsigned
+The user signs each decision about a rule. An entry in a rule's history that should have that signature, and has no valid
+one, is ignored. A warning then names the rule (`unsigned` with `--json`).
+- **Is the rule in force?** The list of active rules says so, not the warning. A rule that is in both is in force as the
+  list words it. One that is only in the warning is not in force for this project and stage. The warning covers every
+  project and stage.
+- **How it happens:** something other than the page wrote or changed the entry, or proposed the rule a second time. An
+  earlier decision was changed or removed. Or the user has chosen a new passphrase since.
+- **What to do:** follow the list, and tell the user which rules the warning names. `rulebook show R7` marks the
+  ignored entries. One of them can be the user's own decision, such as retiring the rule, so leave it to them. The
+  warning stays after they have dealt with it, because the history is kept.
+
 ## While you work
 - `rulebook applied R7 --on <pull request or ticket> --note "what it changed"`
 - `rulebook hindered R7 --on <pull request or ticket> --note "what it cost"`
